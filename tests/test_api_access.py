@@ -58,6 +58,22 @@ def test_public_api_requires_key(tmp_path: Path) -> None:
         assert "Missing API key" in response.json()["detail"]
 
 
+def test_cors_preflight_allows_authorization(tmp_path: Path) -> None:
+    app, _ = _app(tmp_path)
+    with TestClient(app) as client:
+        response = client.options(
+            "/v1/products/resolve",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == "*"
+        assert "authorization" in response.headers["access-control-allow-headers"].lower()
+
+
 def test_key_auth_usage_and_admin_activity(tmp_path: Path) -> None:
     app, _ = _app(tmp_path)
     with TestClient(app) as client:

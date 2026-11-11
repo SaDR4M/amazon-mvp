@@ -23,6 +23,9 @@ Authorization: Bearer amz_xxxxxxxxxxxxxxxxxxxxxxxxx
 Missing, invalid, revoked or inactive keys return `401`.
 A client over its daily quota returns `429`.
 
+The API sends CORS headers (`API_CORS_ORIGINS=*` by default), so browser clients
+can send `Authorization`/`X-API-Key` after a normal preflight.
+
 ## Create a key
 
 Use the Next.js admin at `http://127.0.0.1:3000/api-access`:

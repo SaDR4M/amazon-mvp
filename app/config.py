@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     wait_ms_max: int = 55000
     api_key: str | None = None
     api_require_key: bool = True
+    api_cors_origins: str = "*"
 
     admin_token: str | None = None
     admin_test_url: str = "https://www.amazon.ae/dp/B0CNT61VMZ"

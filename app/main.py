@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.admin.config_store import ConfigStore
@@ -107,6 +108,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
 
     app = FastAPI(
         title="Amazon.ae Product Resolver",
+
         version="0.1.0",
         description=(
             "Self-hosted, API-only Amazon.ae resolver.\n\n"
@@ -131,6 +133,15 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             {"url": "http://127.0.0.1:8000", "description": "Local development"},
         ],
         lifespan=lifespan,
+    )
+
+    cors_origins = [origin.strip() for origin in settings.api_cors_origins.split(",") if origin.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins or ["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     @app.exception_handler(AppError)
