@@ -377,7 +377,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         return JSONResponse(
             status_code=200,
             content=_product_json(cached),
-            headers={"X-Cache": "HIT"},
+            headers={"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
         )
 
     @router.post(

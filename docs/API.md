@@ -328,7 +328,8 @@ Use this to see which VPN ports are healthy and which are cooling down.
 
 | HTTP | `code` | Meaning |
 |---|---|---|
-| 401 | — | Missing/invalid `X-API-Key` |
+| 401 | — | Missing/invalid/revoked/inactive `X-API-Key` |
+| 429 | — | Client daily API quota exceeded |
 | 404 | `PRODUCT_NOT_FOUND` | Amazon returned 404, or ASIN not cached |
 | 422 | `INVALID_URL` | URL has no ASIN, is empty/too long, or is a short link |
 | 422 | `UNSUPPORTED_MARKETPLACE` | Host is not `amazon.ae` |
