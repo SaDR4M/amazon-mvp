@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.admin.config_store import ConfigStore
 from app.admin.routes import router as admin_router
+from app.api_auth import require_api_client
 from app.config import Settings
 from app.errors import AppError, NotImplementedFeatureError
 from app.fetchers.base import Fetcher
@@ -26,6 +28,7 @@ from app.models import (
     ResolveRequest,
 )
 from app.parser.url import parse_amazon_url
+from app.services.api_store import ApiStore
 from app.services.cache import ProductCache
 from app.services.block_probe import BlockProbeStore
 from app.services.jobs import JobManager
@@ -64,6 +67,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     async def lifespan(app):
         cache = ProductCache(settings.database_path)
         usage = UsageStore(settings.usage_database_path)
+        api_store = ApiStore(settings.api_database_path)
         block_probes = BlockProbeStore(settings.block_probe_db_path)
         config_store = ConfigStore(
             settings.egress_config_path,
@@ -76,6 +80,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.settings = settings
         app.state.cache = cache
         app.state.usage = usage
+        app.state.api_store = api_store
         app.state.block_probes = block_probes
         app.state.config_store = config_store
         app.state.stats = stats
@@ -95,6 +100,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         finally:
             await jobs.close()
             await active_fetcher.close()
+            api_store.close()
             usage.close()
             cache.close()
             logger.info("service stopped")
@@ -144,15 +150,36 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             headers=headers,
         )
 
-    async def require_api_key(
-        request: Request,
-        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
-    ) -> None:
-        expected = request.app.state.settings.api_key
-        if expected and x_api_key != expected:
-            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+    @app.middleware("http")
+    async def track_v1_usage(request: Request, call_next):
+        path = request.url.path
+        if not path.startswith("/v1/") or path in {"/v1/usage", "/v1/me"}:
+            return await call_next(request)
+        started = time.perf_counter()
+        response = None
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            client = getattr(request.state, "api_client", None)
+            if client and client.get("client_id") not in {None, "anonymous"}:
+                try:
+                    request.app.state.api_store.record_event(
+                        client_id=client["client_id"],
+                        key_id=client.get("key_id"),
+                        method=request.method,
+                        path=path,
+                        status=status,
+                        latency_ms=int((time.perf_counter() - started) * 1000),
+                        asin=response.headers.get("X-ASIN") if response is not None else None,
+                        cache_hit=bool(response is not None and response.headers.get("X-Cache") == "HIT"),
+                    )
+                except Exception:  # noqa: BLE001 - tracking must not break API responses
+                    logger.exception("failed to record API usage")
 
-    router = APIRouter(prefix="/v1", dependencies=[Depends(require_api_key)])
+    router = APIRouter(prefix="/v1", dependencies=[Depends(require_api_client)])
 
     @app.get("/", tags=["system"], summary="Service info")
     async def index():
@@ -165,6 +192,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "architecture": "/architecture",
             "admin_ui": "http://127.0.0.1:3000",
             "admin_api": "/admin/api/overview",
+            "public_api_docs": "/public-api-guide",
             "health": "/healthz",
             "description": "One page fetch: selected variant + variant option labels/swatches.",
         }
@@ -183,6 +211,13 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             raise HTTPException(status_code=404, detail="API guide not found")
         return FileResponse(path, media_type="text/markdown")
 
+    @app.get("/public-api-guide", include_in_schema=False)
+    async def public_api_guide():
+        path = Path(__file__).resolve().parents[1] / "docs" / "PUBLIC_API.md"
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Public API guide not found")
+        return FileResponse(path, media_type="text/markdown")
+
     @app.get("/healthz", tags=["system"], response_model=HealthResponse, summary="Health and runtime stats")
     async def healthz(request: Request):
         return {
@@ -191,6 +226,40 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "cache_entries": request.app.state.cache.count(),
             "stats": request.app.state.stats.snapshot(),
             "egresses": request.app.state.fetcher.snapshot(),
+        }
+
+    @router.get("/me", tags=["account"], summary="Current API client and quota")
+    async def me(request: Request):
+        client = request.state.api_client
+        if client.get("client_id") == "anonymous":
+            raise HTTPException(status_code=401, detail="API key required")
+        store = request.app.state.api_store
+        return {
+            "client_id": client["client_id"],
+            "name": client["name"],
+            "key_prefix": client.get("key_prefix"),
+            "daily_quota": client["daily_quota"],
+            "used_today": store.count_events_today(client["client_id"]),
+            "usage_today": store.usage_summary(client["client_id"], 1),
+            "usage_7d": store.usage_summary(client["client_id"], 7),
+        }
+
+    @router.get("/usage", tags=["account"], summary="Current API client usage and recent requests")
+    async def my_usage(
+        request: Request,
+        days: int = Query(default=7, ge=1, le=90),
+    ):
+        client = request.state.api_client
+        if client.get("client_id") == "anonymous":
+            raise HTTPException(status_code=401, detail="API key required")
+        store = request.app.state.api_store
+        return {
+            "client_id": client["client_id"],
+            "name": client["name"],
+            "daily_quota": client["daily_quota"],
+            "used_today": store.count_events_today(client["client_id"]),
+            "summary": store.usage_summary(client["client_id"], days),
+            "recent": store.recent_events(client["client_id"], 50),
         }
 
     @router.get(

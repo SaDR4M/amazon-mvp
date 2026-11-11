@@ -20,6 +20,7 @@ class Settings(BaseSettings):
 
     database_path: Path = Path("data/cache.sqlite3")
     usage_database_path: Path = Path("data/usage.sqlite3")
+    api_database_path: Path = Path("data/api.sqlite3")
     block_probe_db_path: Path = Path("data/block_probe.sqlite3")
     cache_ttl_seconds: int = 600
     save_raw_html: bool = False
@@ -46,6 +47,7 @@ class Settings(BaseSettings):
     wait_ms_default: int = 25000
     wait_ms_max: int = 55000
     api_key: str | None = None
+    api_require_key: bool = True
 
     admin_token: str | None = None
     admin_test_url: str = "https://www.amazon.ae/dp/B0CNT61VMZ"

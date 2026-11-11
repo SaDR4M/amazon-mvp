@@ -19,15 +19,24 @@ that same page. It does not fetch every child variant.
 
 ## Authentication
 
-By default no authentication is required (bind to `127.0.0.1`).
-
-If `API_KEY` is set in `.env`, every `/v1` request must include:
+`/v1` uses per-client API keys (`API_REQUIRE_KEY=true` by default). Create a
+client and key in the Next.js admin under **API access**.
 
 ```http
-X-API-Key: <API_KEY>
+X-API-Key: amz_...
 ```
 
-Missing/invalid key returns `401`.
+or:
+
+```http
+Authorization: Bearer amz_...
+```
+
+Missing, invalid, revoked or inactive keys return `401`. A client over its daily
+quota returns `429`. See [`PUBLIC_API.md`](./PUBLIC_API.md) for the public API
+guide, key creation, quotas and examples.
+
+The optional legacy `API_KEY` env var is still accepted as one global key.
 
 ## Conventions
 
@@ -364,7 +373,19 @@ GET    /admin/api/block-probes?limit=20
 GET    /admin/api/exits
 POST   /admin/api/exits/{key}/reset
 POST   /admin/api/discover
+GET    /admin/api/clients
+POST   /admin/api/clients
+PATCH  /admin/api/clients/{client_id}
+GET    /admin/api/clients/{client_id}/keys
+POST   /admin/api/clients/{client_id}/keys
+POST   /admin/api/keys/{key_id}/revoke
+GET    /admin/api/clients/{client_id}/usage?days=7
+GET    /admin/api/activity?limit=50
+GET    /admin/api/api-overview
 ```
+
+API-client endpoints support public API access and tracking. The full key is
+returned only once by `POST /admin/api/clients/{client_id}/keys`.
 
 `GET /admin/api/exits` returns the real exit-IP view: geo, ports grouped under
 the IP, requests vs per-IP cap, successes/blocks, consecutive blocks, cooldown,

@@ -6,7 +6,14 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
 from app.egress_config import EgressConfig
 from app.errors import ConfigValidationError, NotImplementedFeatureError
-from app.models import EgressCreate, EgressTestResult, EgressUpdate
+from app.models import (
+    ApiClientCreate,
+    ApiClientUpdate,
+    ApiKeyCreate,
+    EgressCreate,
+    EgressTestResult,
+    EgressUpdate,
+)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -39,6 +46,10 @@ def _usage(request: Request):
     return request.app.state.usage
 
 
+def _api_store(request: Request):
+    return request.app.state.api_store
+
+
 @router.get("/api/overview", dependencies=[Depends(require_admin)])
 async def overview(request: Request):
     fetcher = _fetcher(request)
@@ -50,6 +61,8 @@ async def overview(request: Request):
         "cache_entries": request.app.state.cache.count(),
         "usage_today": usage.summary(1),
         "usage_7d": usage.summary(7),
+        "api_today": _api_store(request).admin_summary(1),
+        "api_7d": _api_store(request).admin_summary(7),
         "test_url": request.app.state.settings.admin_test_url,
     }
 
@@ -157,4 +170,91 @@ async def block_probes(
     return {
         "runs": store.snapshot(limit=limit),
         "db": str(request.app.state.settings.block_probe_db_path),
+    }
+
+
+@router.get("/api/clients", dependencies=[Depends(require_admin)])
+async def list_clients(request: Request):
+    return {"clients": _api_store(request).list_clients()}
+
+
+@router.post("/api/clients", dependencies=[Depends(require_admin)])
+async def create_client(payload: ApiClientCreate, request: Request):
+    return _api_store(request).create_client(
+        name=payload.name,
+        email=payload.email,
+        notes=payload.notes,
+        daily_quota=payload.daily_quota,
+    )
+
+
+@router.patch("/api/clients/{client_id}", dependencies=[Depends(require_admin)])
+async def update_client(client_id: str, payload: ApiClientUpdate, request: Request):
+    patch = payload.model_dump(exclude_unset=True)
+    if not patch:
+        raise HTTPException(status_code=422, detail="No fields to update")
+    updated = _api_store(request).update_client(client_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="API client not found")
+    return updated
+
+
+@router.get("/api/clients/{client_id}/keys", dependencies=[Depends(require_admin)])
+async def list_client_keys(client_id: str, request: Request):
+    store = _api_store(request)
+    if store.get_client(client_id) is None:
+        raise HTTPException(status_code=404, detail="API client not found")
+    return {"keys": store.list_keys(client_id)}
+
+
+@router.post("/api/clients/{client_id}/keys", dependencies=[Depends(require_admin)])
+async def create_client_key(client_id: str, payload: ApiKeyCreate, request: Request):
+    try:
+        return _api_store(request).create_key(client_id, payload.label)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="API client not found") from exc
+
+
+@router.post("/api/keys/{key_id}/revoke", dependencies=[Depends(require_admin)])
+async def revoke_client_key(key_id: str, request: Request):
+    if not _api_store(request).revoke_key(key_id):
+        raise HTTPException(status_code=404, detail="Key not found or already revoked")
+    return {"revoked": key_id}
+
+
+@router.get("/api/clients/{client_id}/usage", dependencies=[Depends(require_admin)])
+async def client_usage(
+    client_id: str,
+    request: Request,
+    days: int = Query(default=7, ge=1, le=90),
+):
+    store = _api_store(request)
+    if store.get_client(client_id) is None:
+        raise HTTPException(status_code=404, detail="API client not found")
+    return {
+        "client_id": client_id,
+        "summary": store.usage_summary(client_id, days),
+        "recent": store.recent_events(client_id, 100),
+    }
+
+
+@router.get("/api/activity", dependencies=[Depends(require_admin)])
+async def api_activity(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    store = _api_store(request)
+    return {
+        "summary": store.admin_summary(7),
+        "events": store.recent_events(None, limit),
+    }
+
+
+@router.get("/api/api-overview", dependencies=[Depends(require_admin)])
+async def api_overview(request: Request):
+    store = _api_store(request)
+    return {
+        "today": store.admin_summary(1),
+        "seven_days": store.admin_summary(7),
+        "clients": store.list_clients(),
     }

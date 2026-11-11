@@ -160,3 +160,22 @@ class EgressTestResult(BaseModel):
     latency_ms: int | None = None
     error: str | None = None
     retry_after: int | None = None
+
+
+class ApiClientCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    email: str | None = Field(default=None, max_length=200)
+    notes: str | None = Field(default=None, max_length=500)
+    daily_quota: int = Field(default=1000, ge=1)
+
+
+class ApiClientUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    email: str | None = Field(default=None, max_length=200)
+    notes: str | None = Field(default=None, max_length=500)
+    active: bool | None = None
+    daily_quota: int | None = Field(default=None, ge=1)
+
+
+class ApiKeyCreate(BaseModel):
+    label: str | None = Field(default=None, max_length=100)

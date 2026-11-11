@@ -19,6 +19,8 @@ def settings(tmp_path: Path) -> Settings:
         _env_file=None,
         database_path=tmp_path / "cache.sqlite3",
         usage_database_path=tmp_path / "usage.sqlite3",
+        api_database_path=tmp_path / "api.sqlite3",
+        api_require_key=False,
         block_probe_db_path=tmp_path / "block_probe.sqlite3",
         egress_config_path=tmp_path / "egresses.yaml",
         fetch_backend="mock",

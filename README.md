@@ -75,8 +75,8 @@ proxy, that exit IP is flagged; rotate to another exit IP and wait for the coold
 ## Admin UI — Next.js (new)
 
 The frontend is a separate repository at `../amazon-ae-admin`. It is a Next.js
-16 console with Overview, Proxies, Exit IPs, Usage, and Block lab pages, and
-proxies `/api/*` to the FastAPI admin API on `:8000`.
+16 console with Overview, Proxies, Exit IPs, Usage, API access, and Block lab
+pages, and proxies `/api/*` to the FastAPI admin API on `:8000`.
 
 ```bash
 cd ../amazon-ae-admin
@@ -276,7 +276,21 @@ GET  /v1/egresses                                 proxy health
 GET  /healthz                                     service stats
 ```
 
-If `API_KEY` is set in `.env`, every `/v1` call needs `X-API-Key: <key>`.
+### Public API access
+
+`/v1` uses **per-client API keys** (`API_REQUIRE_KEY=true` by default). Create a
+client and key in the Next.js admin under **API access**, or with the admin API.
+
+- Send `X-API-Key: amz_...` or `Authorization: Bearer amz_...`.
+- Full key is shown once at creation.
+- Each client has a daily quota; usage and recent requests are tracked.
+- Clients can inspect themselves with `GET /v1/me` and `GET /v1/usage`.
+- Admins see all active clients and requests in **API access**.
+
+Full guide: [`docs/PUBLIC_API.md`](docs/PUBLIC_API.md), also served at
+`/public-api-guide`.
+
+The optional legacy `API_KEY` env var is still accepted as a single global key.
 
 ## Behaviour and limits
 
@@ -337,6 +351,8 @@ app/
   parser/amazon.py     single-page parser + twister variant extraction
   fetchers/curl.py     egress pool, curl transport, pacing, cooldown, hot reload
   fetchers/mock.py     fixture-backed fetcher for tests
+  api_auth.py          per-client API key auth + quota
+  services/api_store.py clients, keys, event tracking
   services/            cache, jobs, product service, stats, usage, block-probe reader
 ../amazon-ae-admin/    Next.js admin console (separate repo)
 config/egresses.example.yaml
