@@ -231,7 +231,40 @@ running (cold/blocked proxy, or `wait_ms` elapsed).
     "asin": "B0CNT61VMZ",
     "title": "EPOMAKER x AULA F75 Gasket Mechanical Keyboard with Knob",
     "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
-    "price": { "amount": "197.98", "currency": "AED", "list_amount": "293.99" },
+    "price": {
+      "amount": "197.98",
+      "currency": "AED",
+      "list_amount": "293.99",
+      "discount_amount": "96.01",
+      "discount_percent": 33.0
+    },
+    "shipping": {
+      "delivery_location": "Dubai",
+      "free": true,
+      "cost": { "amount": "0.00", "currency": "AED" },
+      "delivery_time": "Friday, 13 November",
+      "method": "standard",
+      "prime_eligible": false,
+      "prime_delivery_time": null,
+      "options": [
+        {
+          "method": "standard",
+          "price_text": "FREE",
+          "free": true,
+          "cost": { "amount": "0.00", "currency": "AED" },
+          "delivery_time": "Friday, 13 November",
+          "program": "cfs"
+        },
+        {
+          "method": "express",
+          "price_text": "Rush",
+          "free": null,
+          "cost": null,
+          "delivery_time": "Today by 4:31 PM",
+          "program": "express"
+        }
+      ]
+    },
     "availability": "in_stock",
     "rating": { "value": 4.5, "count": 4143 },
     "images": ["https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg"],
@@ -253,7 +286,13 @@ running (cold/blocked proxy, or `wait_ms` elapsed).
       "asin": "B0CNT61VMZ",
       "attributes": { "Color": "Light Blue", "Size": "LEOBOG Reaper Switch" },
       "swatch_image_url": "https://m.media-amazon.com/images/I/41VXRZXVpUL._SS64_.jpg",
-      "price": { "amount": "197.98", "currency": "AED", "list_amount": "293.99" },
+      "price": {
+        "amount": "197.98",
+        "currency": "AED",
+        "list_amount": "293.99",
+        "discount_amount": "96.01",
+        "discount_percent": 33.0
+      },
       "image": "https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg",
       "selected": true
     }
@@ -299,6 +338,13 @@ The optional legacy `API_KEY` env var is still accepted as a single global key.
 - **Variant options are free.** Labels/ASINs and swatch thumbnails are parsed from
   the page. Per-variant prices and full images would require one child page per
   variant; `enrich_variants=true` returns `501` for now.
+- **Shipping and Prime:** the selected page returns delivery location, free/paid
+  shipping, delivery estimate, standard/express options, and Prime eligibility.
+  Prime comes from the product-level `isPrime` flag or product-scoped badges; it
+  is not inferred from “Fulfilled by Amazon”. Unknown Prime state is `null`.
+- **Discount:** `discount_amount` is computed from list/current price;
+  `discount_percent` uses Amazon’s displayed percentage when present, otherwise
+  computes it.
 - **Cache:** 10 minutes per ASIN. Repeat requests and variant switches are cache
   hits.
 - **Latency:** a warm live fetch took **3.49 s** through the AE exit, plus

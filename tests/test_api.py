@@ -13,6 +13,11 @@ def test_resolve_returns_product(client) -> None:
     assert body["selected"]["asin"] == "B0CNT61VMZ"
     assert body["selected"]["price"]["amount"] == "197.98"
     assert body["selected"]["price"]["currency"] == "AED"
+    assert body["selected"]["price"]["discount_amount"] == "96.01"
+    assert body["selected"]["price"]["discount_percent"] == 33.0
+    assert body["selected"]["shipping"]["free"] is True
+    assert body["selected"]["shipping"]["delivery_location"] == "Dubai"
+    assert body["selected"]["shipping"]["prime_eligible"] is False
     assert body["selected"]["rating"]["value"] == 4.5
     assert len(body["variant_options"]) == 9
     assert body["variant_options_complete"] is True

@@ -13,6 +13,9 @@ from app.models import (
     ProductResponse,
     Rating,
     SelectedVariant,
+    ShippingCost,
+    ShippingInfo,
+    ShippingOption,
     VariantDimension,
     VariantDimensionValue,
     VariantOption,
@@ -236,6 +239,160 @@ def _extract_seller(soup: BeautifulSoup) -> tuple[str | None, str | None]:
             fulfilled_by = " ".join(deduped)
 
     return seller, fulfilled_by
+
+
+def _parse_discount(
+    soup: BeautifulSoup,
+    amount: str | None,
+    list_amount: str | None,
+) -> tuple[str | None, float | None]:
+    displayed: float | None = None
+    savings_text = _first_text(
+        soup,
+        (
+            ".savingPriceOverride",
+            ".savingsPercentage",
+            "#apex-pricetopay-accessibility-label",
+        ),
+    )
+    if savings_text:
+        match = re.search(r"(-?\d+(?:\.\d+)?)\s*%", savings_text)
+        if not match:
+            match = re.search(r"(\d+(?:\.\d+)?)\s*percent", savings_text, re.IGNORECASE)
+        if match:
+            displayed = round(abs(float(match.group(1))), 2)
+
+    discount_amount: str | None = None
+    computed: float | None = None
+    if amount and list_amount:
+        try:
+            current = Decimal(amount)
+            original = Decimal(list_amount)
+        except InvalidOperation:
+            current = original = Decimal(0)
+        if original > current:
+            delta = original - current
+            discount_amount = f"{delta:.2f}"
+            computed = float(delta / original * 100)
+
+    if discount_amount is None and displayed is None:
+        return None, None
+    percent = displayed if displayed is not None else round(computed, 2) if computed is not None else None
+    return discount_amount, percent
+
+
+def _shipping_method(program: str | None, text: str | None) -> str | None:
+    if program == "cfs":
+        return "standard"
+    if program == "express":
+        return "express"
+    if program == "prime":
+        return "prime"
+    program_lower = (program or "").lower()
+    if "same_day" in program_lower or "same-day" in program_lower:
+        return "same_day"
+    lowered = (text or "").lower()
+    if "same day" in lowered or "same-day" in lowered or "fastest" in lowered:
+        return "same_day"
+    if "rush" in lowered or "express" in lowered:
+        return "express"
+    if "delivery" in lowered:
+        return "standard"
+    return program
+
+
+def _extract_shipping(
+    soup: BeautifulSoup,
+    html: str,
+    currency: str,
+) -> ShippingInfo | None:
+    block = soup.select_one("#deliveryBlockMessage") or soup.select_one(
+        "#mir-layout-DELIVERY_BLOCK"
+    )
+    if block is None:
+        return None
+
+    options: list[ShippingOption] = []
+    for span in block.select("[data-csa-c-delivery-price]"):
+        price_text = _attr(span, "data-csa-c-delivery-price")
+        delivery_time = _attr(span, "data-csa-c-delivery-time")
+        program = _attr(span, "data-csa-c-delivery-benefit-program-id")
+        text = _text(span)
+        method = _shipping_method(program, text)
+
+        parsed_amount, parsed_currency = _parse_money(price_text)
+        if price_text and price_text.strip().upper() == "FREE":
+            cost = ShippingCost(amount="0.00", currency=currency)
+            free = True
+        elif parsed_amount is not None:
+            cost = ShippingCost(
+                amount=parsed_amount, currency=(parsed_currency or currency).upper()
+            )
+            free = Decimal(parsed_amount) == 0
+        else:
+            cost = None
+            free = None
+
+        options.append(
+            ShippingOption(
+                method=method,
+                price_text=price_text,
+                free=free,
+                cost=cost,
+                delivery_time=delivery_time,
+                program=program,
+            )
+        )
+
+    if not options:
+        text = _text(block)
+        if text:
+            options.append(
+                ShippingOption(
+                    method="standard",
+                    price_text=None,
+                    free="free" in text.lower(),
+                    cost=None,
+                    delivery_time=None,
+                    program=None,
+                )
+            )
+
+    location_text = _first_text(soup, ("#contextualIngressPtLabel_deliveryShortLine",))
+    delivery_location = None
+    if location_text:
+        delivery_location = re.sub(
+            r"^(Delivering to|Deliver to)\s+", "", location_text, flags=re.IGNORECASE
+        )
+        delivery_location = re.sub(
+            r"\s*-\s*Update location.*$", "", delivery_location, flags=re.IGNORECASE
+        ).strip() or None
+
+    prime_eligible: bool | None = None
+    prime_match = re.search(r"[?&]isPrime=([01])", html)
+    if prime_match:
+        prime_eligible = prime_match.group(1) == "1"
+    elif any(option.program == "prime" for option in options):
+        prime_eligible = True
+    else:
+        scoped = soup.select_one(
+            "#prime-badge, #buybox .a-icon-prime, #buybox img[alt*='Prime'], "
+            "#deliveryBlockMessage [data-csa-c-delivery-benefit-program-id='prime']"
+        )
+        if scoped is not None:
+            prime_eligible = True
+
+    primary = options[0] if options else None
+    return ShippingInfo(
+        delivery_location=delivery_location,
+        free=primary.free if primary else None,
+        cost=primary.cost if primary else None,
+        delivery_time=primary.delivery_time if primary else None,
+        method=primary.method if primary else None,
+        prime_eligible=prime_eligible,
+        prime_delivery_time=primary.delivery_time if primary and prime_eligible else None,
+        options=options,
+    )
 
 
 def _extract_swatches(soup: BeautifulSoup) -> tuple[dict[str, dict[str, dict[str, str | None]]], dict[tuple[str, str], str]]:
@@ -513,14 +670,19 @@ def parse_product(html: str, parsed: ParsedUrl) -> ProductResponse:
         except InvalidOperation:
             list_amount = None
 
+    discount_amount, discount_percent = _parse_discount(soup, amount, list_amount)
+    currency_code = (currency or parsed.currency or "AED").upper()
     price = None
     if amount or list_amount:
         price = Money(
             amount=amount,
-            currency=(currency or parsed.currency or "AED").upper(),
+            currency=currency_code,
             list_amount=list_amount,
+            discount_amount=discount_amount,
+            discount_percent=discount_percent,
         )
 
+    shipping = _extract_shipping(soup, html, currency_code)
     images = _extract_images(soup)
     rating = _extract_rating(soup)
     availability = _extract_availability(soup)
@@ -580,6 +742,7 @@ def parse_product(html: str, parsed: ParsedUrl) -> ProductResponse:
             title=title,
             url=f"https://www.amazon.ae/dp/{current_asin}",
             price=price,
+            shipping=shipping,
             availability=availability,
             rating=rating,
             images=images,

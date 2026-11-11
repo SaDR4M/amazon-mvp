@@ -9,6 +9,8 @@ class Money(BaseModel):
     amount: str | None = None
     currency: str = "AED"
     list_amount: str | None = None
+    discount_amount: str | None = None
+    discount_percent: float | None = None
 
 
 class Rating(BaseModel):
@@ -16,11 +18,37 @@ class Rating(BaseModel):
     count: int | None = None
 
 
+class ShippingCost(BaseModel):
+    amount: str | None = None
+    currency: str = "AED"
+
+
+class ShippingOption(BaseModel):
+    method: str | None = None
+    price_text: str | None = None
+    free: bool | None = None
+    cost: ShippingCost | None = None
+    delivery_time: str | None = None
+    program: str | None = None
+
+
+class ShippingInfo(BaseModel):
+    delivery_location: str | None = None
+    free: bool | None = None
+    cost: ShippingCost | None = None
+    delivery_time: str | None = None
+    method: str | None = None
+    prime_eligible: bool | None = None
+    prime_delivery_time: str | None = None
+    options: list[ShippingOption] = Field(default_factory=list)
+
+
 class SelectedVariant(BaseModel):
     asin: str
     title: str | None = None
     url: str
     price: Money | None = None
+    shipping: ShippingInfo | None = None
     availability: str = "unknown"
     rating: Rating = Field(default_factory=Rating)
     images: list[str] = Field(default_factory=list)

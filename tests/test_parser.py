@@ -33,6 +33,21 @@ def test_parses_selected_variant_and_price() -> None:
     assert product.selected.price.amount == "197.98"
     assert product.selected.price.list_amount == "293.99"
     assert product.selected.price.currency == "AED"
+    assert product.selected.price.discount_amount == "96.01"
+    assert product.selected.price.discount_percent == 33.0
+    assert product.selected.shipping is not None
+    assert product.selected.shipping.free is True
+    assert product.selected.shipping.cost is not None
+    assert product.selected.shipping.cost.amount == "0.00"
+    assert product.selected.shipping.cost.currency == "AED"
+    assert product.selected.shipping.delivery_time == "Friday, 13 November"
+    assert product.selected.shipping.delivery_location == "Dubai"
+    assert product.selected.shipping.method == "standard"
+    assert product.selected.shipping.prime_eligible is False
+    assert product.selected.shipping.prime_delivery_time is None
+    assert len(product.selected.shipping.options) == 2
+    assert product.selected.shipping.options[1].method == "express"
+    assert product.selected.shipping.options[1].price_text == "Rush"
     assert product.selected.availability == "in_stock"
     assert product.selected.rating.value == 4.5
     assert product.selected.rating.count == 4143
@@ -70,8 +85,27 @@ def test_detects_automated_access_page() -> None:
 
 
 def test_money_parsing() -> None:
-    from app.parser.amazon import _parse_money
+    from app.parser.amazon import _parse_money, _shipping_method
 
     assert _parse_money("AED 1,234.50") == ("1234.50", "AED")
     assert _parse_money("د.إ 99") == ("99.00", "AED")
     assert _parse_money(None) == (None, None)
+    assert _shipping_method("SUB_SAME_DAY_TODAY_WITH_TOMORROW", "fastest") == "same_day"
+
+
+def test_paid_shipping_and_prime_eligible() -> None:
+    parsed = parse_amazon_url(EXAMPLE)
+    html = load_product_html().replace(
+        'data-csa-c-delivery-price="FREE"', 'data-csa-c-delivery-price="AED 15.00"'
+    )
+    paid = parse_product(html, parsed)
+    assert paid.selected.shipping is not None
+    assert paid.selected.shipping.free is False
+    assert paid.selected.shipping.cost is not None
+    assert paid.selected.shipping.cost.amount == "15.00"
+
+    prime_html = load_product_html().replace("&isPrime=0&", "&isPrime=1&")
+    prime = parse_product(prime_html, parsed)
+    assert prime.selected.shipping is not None
+    assert prime.selected.shipping.prime_eligible is True
+    assert prime.selected.shipping.prime_delivery_time == "Friday, 13 November"

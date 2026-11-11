@@ -106,7 +106,36 @@ available variant options.
     "price": {
       "amount": "197.98",
       "currency": "AED",
-      "list_amount": "293.99"
+      "list_amount": "293.99",
+      "discount_amount": "96.01",
+      "discount_percent": 33.0
+    },
+    "shipping": {
+      "delivery_location": "Dubai",
+      "free": true,
+      "cost": {"amount": "0.00", "currency": "AED"},
+      "delivery_time": "Friday, 13 November",
+      "method": "standard",
+      "prime_eligible": false,
+      "prime_delivery_time": null,
+      "options": [
+        {
+          "method": "standard",
+          "price_text": "FREE",
+          "free": true,
+          "cost": {"amount": "0.00", "currency": "AED"},
+          "delivery_time": "Friday, 13 November",
+          "program": "cfs"
+        },
+        {
+          "method": "express",
+          "price_text": "Rush",
+          "free": null,
+          "cost": null,
+          "delivery_time": "Today by 4:31 PM",
+          "program": "express"
+        }
+      ]
     },
     "availability": "in_stock",
     "rating": {"value": 4.5, "count": 4143},
@@ -140,7 +169,13 @@ available variant options.
       "asin": "B0CNT61VMZ",
       "attributes": {"Color": "Light Blue", "Size": "LEOBOG Reaper Switch"},
       "swatch_image_url": "https://m.media-amazon.com/images/I/41VXRZXVpUL._SS64_.jpg",
-      "price": {"amount": "197.98", "currency": "AED", "list_amount": "293.99"},
+      "price": {
+        "amount": "197.98",
+        "currency": "AED",
+        "list_amount": "293.99",
+        "discount_amount": "96.01",
+        "discount_percent": 33.0
+      },
       "image": "https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg",
       "selected": true
     },
@@ -165,6 +200,16 @@ Notes:
 
 - `price` can be `null` when Amazon exposes no buy-box offer for that
   session/location (for example, an out-of-stock or international-shipping view).
+- `price.discount_amount` is `list_amount - amount`; `discount_percent` uses
+  Amazon’s displayed savings percentage when present, otherwise computes it.
+  Both are `null` when there is no list price or no discount.
+- `shipping` can be `null` when the page has no delivery block. `shipping.free`
+  and `shipping.cost` describe the primary delivery option; `shipping.options`
+  lists standard/express alternatives. `price_text` preserves values like
+  `FREE` and `Rush`, which are not always monetary.
+- `shipping.prime_eligible` comes from the product-level `isPrime` flag or
+  product-scoped Prime badge. It is `null` when unknown and is **not** inferred
+  from `fulfilled_by=Amazon`.
 - Only the selected variant has `price`/`image` populated in `variant_options`.
   Other options have labels, ASIN and swatch image only.
 - `variant_options_complete` is `true` when the page exposed the full
