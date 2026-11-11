@@ -1,0 +1,30 @@
+# One entry per local proxy endpoint.
+#
+# The service does not speak VLESS/AnyTLS/Snell itself. Run your existing
+# v2rayN / sing-box / mihomo client, expose one local HTTP or SOCKS port per
+# egress, and list those ports here.
+#
+# Example: v2rayN currently exposes a SOCKS port on 10808.
+egresses:
+  - name: local-xray
+    proxy: socks5h://127.0.0.1:10808
+    geo: US
+    enabled: true
+    min_gap_seconds: 120
+    daily_budget: 300
+
+  # Add more local ports for more VPN configs, for example:
+  #
+  # - name: uae-1
+  #   proxy: socks5h://127.0.0.1:10001
+  #   geo: AE
+  #   enabled: true
+  #   min_gap_seconds: 120
+  #   daily_budget: 300
+  #
+  # - name: germany-1
+  #   proxy: socks5h://127.0.0.1:10002
+  #   geo: DE
+  #   enabled: true
+  #   min_gap_seconds: 120
+  #   daily_budget: 200

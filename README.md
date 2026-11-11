@@ -1,0 +1,368 @@
+# Amazon.ae Product Resolver — MVP
+
+Self-hosted, API-only MVP. It accepts an Amazon.ae product/variant URL, fetches
+**one product page**, and returns:
+
+- the selected variant's title, price, list price, availability, rating, images,
+  seller and fulfilment;
+- the variant options that exist on that page (ASIN + labels + swatch image when
+  present);
+- no prices/images for unselected variants. When a user selects another variant,
+  call the API again with that variant's ASIN/URL.
+
+The service does **not** speak VLESS/AnyTLS/Snell. It expects one local SOCKS or
+HTTP proxy port per VPN proxy. Your existing v2rayN / sing-box / mihomo client
+supplies those ports.
+
+Visual system design: [`docs/architecture.html`](docs/architecture.html), also
+served at `http://127.0.0.1:8000/architecture` when the API is running.
+
+## Quick start
+
+```bash
+cd /home/dante/Desktop/amazon-ae-mvp
+
+# The virtualenv is already installed in this workspace.
+cp -n config/egresses.example.yaml config/egresses.yaml
+
+# Check one proxy (each check sends a real Amazon request).
+.venv/bin/python scripts/check_egress.py --name ae-emirates
+
+# Run the API
+./run.sh
+# or: .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+The example proxy config points at v2rayN's local SOCKS port:
+
+```yaml
+egresses:
+  - name: proxy
+    proxy: socks5h://127.0.0.1:10808
+    geo: US
+    enabled: true
+    min_gap_seconds: 120
+    daily_budget: 300
+```
+
+Add one entry per local proxy port. For 10 locations, expose 10 local ports
+(for example 10001–10010) from your proxy clients and list them here. Prefer a
+UAE proxy for UAE pricing. Set `PREFER_GEO=AE` in `.env` if you have one.
+
+### Turning VLESS configs into local ports
+
+If you have raw `vless://` configs, this helper generates an Xray config and
+starts a local SOCKS port. It never prints the URL back:
+
+```bash
+.venv/bin/python scripts/vless_egress.py \
+  --url "vless://..." \
+  --port 10001 \
+  --name usa-3 \
+  --geo US \
+  --run
+```
+
+It prints the matching `egresses.yaml` snippet. Run one instance per VLESS
+config on a different port. For AnyTLS/Snell, use your existing sing-box or
+mihomo client and add its local port instead.
+
+The service uses system `curl` as its HTTP transport. During testing, `curl`'s
+TLS fingerprint was accepted by amazon.ae where default Python HTTP clients
+received Amazon's "automated access" page. If `curl` is also blocked on a
+proxy, that exit IP is flagged; rotate to another exit IP and wait for the cooldown.
+
+## Admin UI — Next.js (new)
+
+The frontend is a separate repository at `../amazon-ae-admin`. It is a Next.js
+16 console with Overview, Proxies, Exit IPs, Usage, and Block lab pages, and
+proxies `/api/*` to the FastAPI admin API on `:8000`.
+
+```bash
+cd ../amazon-ae-admin
+./run.sh
+# or: npm install && npm run dev
+```
+
+Open:
+
+```
+http://127.0.0.1:3000
+```
+
+It binds to `127.0.0.1` by default. If `ADMIN_TOKEN` is set on the backend, the
+UI prompts for it. Light/dark themes are supported; the toggle is in the sidebar
+footer and mobile header.
+
+Backend URL override:
+
+```bash
+cp .env.example .env.local
+# BACKEND_URL=http://127.0.0.1:8000
+```
+
+The page is a small self-hosted control panel (no framework, no external assets).
+Rate limiting, cookies, cooldown and retirement are keyed by **real exit IP**,
+not by proxy name; multiple local ports that share an exit IP share one budget.
+It shows:
+
+- **exit IPs**: real public IP behind each proxy, geo, status, requests vs
+  per-IP cap, successes/blocks, consecutive blocks, cooldown/retirement;
+- **reset** an exit IP (clears its cookies, cooldown and retirement);
+- **discover exit IPs** through all configured proxies;
+- every proxy: geo, proxy address, exit IP, health, cooldown, today's
+  requests/budget, successes, blocks, last latency/status/error;
+- **add proxy**: name, local proxy URL, geo, minimum gap, daily budget, enabled;
+- **test** one proxy with a single real Amazon request;
+- enable/disable/delete proxies;
+- persisted daily usage history (7 days by default).
+
+Config changes are written atomically to `config/egresses.yaml` with a
+`.bak` copy and mode `0600`. The fetcher hot-reloads; stats survive the reload.
+The UI rewrites the YAML, so comments in the file are not preserved.
+
+Security:
+
+- If `ADMIN_TOKEN` is set, the UI asks for it and every admin API call needs
+  `X-Admin-Token`.
+- If `ADMIN_TOKEN` is empty, admin API access is allowed only from `127.0.0.1`.
+- The UI only accepts **local** `socks5h://`, `socks5://`, `http://`, or
+  `https://` proxy ports. Remote proxy hosts are rejected unless
+  `ALLOW_REMOTE_PROXY=true`.
+- Proxy URLs are returned only in masked form (`proxy_display`); credentials are
+  replaced with `***@`.
+
+### Sadra sing-box import
+
+The active Sadra profile was imported with `scripts/import_singbox.py`:
+
+- 60 Snell/AnyTLS outbounds → local SOCKS ports `10001–10060`
+- the existing local v2rayN port is kept as proxy **`proxy`** (`10808`)
+- total: **61 proxies** in `config/egresses.yaml`
+- generated sing-box config: `config/singbox/sadra.json` (mode `0600`,
+  gitignored; it contains credentials)
+- sing-box runs with:
+
+```bash
+.venv/bin/python scripts/import_singbox.py --run
+```
+
+Stop it with:
+
+```bash
+pkill -f 'sing-box run -c .*sadra.json'
+```
+
+Proxy names are sanitized from the tags, for example `ae-emirates`, `us-usa-01`,
+`nl-nld-01`, `gr-greece`. The service prefers `geo=AE` first and rotates on a
+block. In a live test, the AE proxy and `proxy` were blocked, and the service
+successfully fell back to `gr-greece`, returning AED 197.98 in ~4.97 s.
+
+Not every imported outbound is healthy; check individual proxies with:
+
+```bash
+.venv/bin/python scripts/check_egress.py --name ae-emirates
+```
+
+### Block lab
+
+The admin page also shows read-only results from `scripts/block_probe.py`.
+That script deliberately drives one proxy until Amazon blocks it, then probes
+until the block clears:
+
+```bash
+.venv/bin/python scripts/block_probe.py \
+  --egress proxy \
+  --interval 60 \
+  --max-requests 20 \
+  --release \
+  --release-interval 120 \
+  --yes
+```
+
+It writes raw attempts and a summary to `data/block_probe.sqlite3` and
+`data/block_probe/<run-id>.json`, and the results appear in the **Block lab**
+section of the Next.js admin (`:3000`). It does not update the service's own cooldown or usage
+counters — it is a separate experiment. Full methodology:
+[`docs/BLOCK_TEST.md`](docs/BLOCK_TEST.md).
+
+Useful fields: `successes_before_block`, `attempts_before_block`,
+`first_block_at`, `released_at`, `block_duration_s`, and the per-attempt
+classification (`success` / `blocked` / `error`).
+
+## API
+
+Full human-readable docs: [`docs/API.md`](docs/API.md). Offline OpenAPI schema:
+[`docs/openapi.json`](docs/openapi.json).
+
+When the service is running:
+
+- Swagger UI: `http://127.0.0.1:8000/docs`
+- ReDoc: `http://127.0.0.1:8000/redoc`
+- OpenAPI JSON: `http://127.0.0.1:8000/openapi.json`
+- Architecture / system design UI: `http://127.0.0.1:8000/architecture`
+- Admin UI (Next.js): `http://127.0.0.1:3000`
+- Markdown API guide: `http://127.0.0.1:8000/api-guide`
+
+Regenerate the offline schema after changing endpoints:
+
+```bash
+.venv/bin/python scripts/export_openapi.py
+```
+
+### Resolve a product/variant URL
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
+  -H 'content-type: application/json' \
+  -d '{"url":"https://www.amazon.ae/dp/B0CNT61VMZ"}' | jq
+```
+
+Response: `200` with the product, or `202` with a job ID if the fetch is still
+running (cold/blocked proxy, or `wait_ms` elapsed).
+
+```json
+{
+  "requested_asin": "B0CNT61VMZ",
+  "parent_asin": "B0CR5WGJVY",
+  "marketplace": "amazon.ae",
+  "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+  "selected": {
+    "asin": "B0CNT61VMZ",
+    "title": "EPOMAKER x AULA F75 Gasket Mechanical Keyboard with Knob",
+    "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+    "price": { "amount": "197.98", "currency": "AED", "list_amount": "293.99" },
+    "availability": "in_stock",
+    "rating": { "value": 4.5, "count": 4143 },
+    "images": ["https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg"],
+    "seller": "EPOMAKER AE",
+    "fulfilled_by": "Amazon",
+    "attributes": { "Color": "Light Blue", "Size": "LEOBOG Reaper Switch" }
+  },
+  "variant_dimensions": [
+    {
+      "key": "color_name",
+      "label": "Color",
+      "values": [
+        { "value": "Light Blue", "asin": "B0CNT61VMZ", "selected": true }
+      ]
+    }
+  ],
+  "variant_options": [
+    {
+      "asin": "B0CNT61VMZ",
+      "attributes": { "Color": "Light Blue", "Size": "LEOBOG Reaper Switch" },
+      "swatch_image_url": "https://m.media-amazon.com/images/I/41VXRZXVpUL._SS64_.jpg",
+      "price": { "amount": "197.98", "currency": "AED", "list_amount": "293.99" },
+      "image": "https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg",
+      "selected": true
+    }
+  ],
+  "variant_options_complete": true,
+  "enrichment": "none",
+  "fetched_at": "2026-11-11T10:00:00+00:00",
+  "cache_hit": false,
+  "latency_ms": 5900
+}
+```
+
+Other endpoints:
+
+```text
+GET  /v1/products/{asin}?marketplace=amazon.ae   cached product
+GET  /v1/jobs/{job_id}                            job status/result
+POST /v1/products/import                          {"urls":[...]} max 50
+GET  /v1/egresses                                 proxy health
+GET  /healthz                                     service stats
+```
+
+If `API_KEY` is set in `.env`, every `/v1` call needs `X-API-Key: <key>`.
+
+## Behaviour and limits
+
+- **One page per request.** The variant list comes from the page's
+  `twister` data; selected price/images come from the same page. No child fetches.
+- **Variant options are free.** Labels/ASINs and swatch thumbnails are parsed from
+  the page. Per-variant prices and full images would require one child page per
+  variant; `enrich_variants=true` returns `501` for now.
+- **Cache:** 10 minutes per ASIN. Repeat requests and variant switches are cache
+  hits.
+- **Latency:** a warm live fetch took **3.49 s** through the AE exit, plus
+  ~0.15 s parsing. `202 + polling` covers cold/blocked cases.
+- **Blocking:** the block kind is classified (`automated_access`, `captcha`,
+  `waf_challenge`, `rate_limited`, `soft_block`). The exit IP is cooled down with
+  an escalation ladder **15 min → 1 h → 6 h → 24 h**, its cookie jar is deleted,
+  and it is **retired** after 4 consecutive blocks. The next distinct exit IP is
+  tried. If all are cooling/retired, the API returns `503` with `Retry-After`.
+- **Pacing:** default **120 s per real exit IP** with **±30% jitter**, one
+  request in flight per exit, and a **150 requests/day per-IP cap**. Multiple
+  local ports that share an exit IP share this budget. The per-port
+  `daily_budget` still caps its own contribution. A one-hour stress test at
+  60 s/port without cooldown showed ~51% success; the service's cooldown and
+  rotation are designed to avoid that sustained state.
+- **Capacity:** with ~50 healthy exit IPs at 120 s each, the ceiling is about
+  **25 fresh fetches/minute**. A 5-minute test at 30/min accepted 150 requests,
+  but only 66 returned 200 immediately; 81 were queued as 202 and 3 failed.
+  Of the queued jobs, 80 succeeded later: **146/150 eventual success (97.3%)**.
+  Use **20–25/min** as the safe sustained target; 30/min creates a backlog.
+  Cache hits bypass this limit.
+- **Unverified exits:** if exit-IP discovery fails, that proxy is skipped by
+  default (`ALLOW_UNVERIFIED_EXITS=false`) so dead ports do not add latency.
+- **Not implemented:** short links (`amzn.to`), other marketplaces, background
+  variant enrichment, distributed job persistence. The MVP is in-memory jobs +
+  SQLite cache.
+
+## Tests
+
+```bash
+.venv/bin/pytest -q
+```
+
+The parser tests use a real Amazon.ae HTML fixture captured for ASIN
+`B0CNT61VMZ`, plus an Amazon block-page fixture.
+
+## Project layout
+
+```text
+app/
+  main.py              FastAPI app + routes
+  config.py            settings (.env)
+  models.py            API/domain models
+  errors.py            error taxonomy
+  egress_config.py     validated egress config model
+  admin/
+    config_store.py    atomic YAML read/write + backup + 0600
+    routes.py          /admin API
+  parser/url.py        ASIN extraction and SSRF-safe allow-list
+  parser/amazon.py     single-page parser + twister variant extraction
+  fetchers/curl.py     egress pool, curl transport, pacing, cooldown, hot reload
+  fetchers/mock.py     fixture-backed fetcher for tests
+  services/            cache, jobs, product service, stats, usage, block-probe reader
+../amazon-ae-admin/    Next.js admin console (separate repo)
+config/egresses.example.yaml
+config/singbox/       generated sing-box config (gitignored, 0600)
+scripts/check_egress.py
+scripts/block_probe.py
+scripts/import_singbox.py
+tests/fixtures/        real product page + block page
+```
+
+## Security / operations
+
+- Bind to `127.0.0.1` by default. The service accepts arbitrary user URLs, so the
+  parser enforces an `amazon.ae` host allow-list and rejects embedded credentials.
+- Proxy ports should listen on localhost only. Do not expose them publicly.
+- Do not commit `config/egresses.yaml` or `.env`; both are gitignored.
+- The VLESS URL pasted into the chat was **not** written to this project. Treat it
+  as exposed and rotate it.
+- Amazon's Conditions of Use prohibit automated data collection. This is a
+  self-hosted implementation, so the ToS/legal risk stays with you. Keep volume
+  low and private.
+
+## Next steps
+
+1. Open the Next.js admin at `http://127.0.0.1:3000`, add your local proxy ports, and test each one.
+2. Run `scripts/check_egress.py` until you have 3+ healthy proxies.
+3. Start `./run.sh` and resolve 20 real product URLs.
+4. If a single page is not enough, add background variant enrichment as a
+   separate low-priority queue — never inside the 5–6 second request path.

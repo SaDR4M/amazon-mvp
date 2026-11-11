@@ -1,0 +1,595 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+from bs4 import BeautifulSoup
+
+from app.errors import ParseError
+from app.models import (
+    Money,
+    ProductResponse,
+    Rating,
+    SelectedVariant,
+    VariantDimension,
+    VariantDimensionValue,
+    VariantOption,
+)
+from app.parser.url import ParsedUrl
+
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_MONEY_RE = re.compile(r"(?:AED|د\.إ|USD|SAR|EUR|GBP)?\s*([0-9][0-9,]*\.?[0-9]*)", re.IGNORECASE)
+_CURRENCY_RE = re.compile(r"\b(AED|USD|SAR|EUR|GBP)\b|د\.إ", re.IGNORECASE)
+_BLOCK_MARKERS = (
+    "api-services-support",
+    "To discuss automated access to Amazon data",
+    "awsWafCookieDomainList",
+    "challenge-container",
+    "Enter the characters you see below",
+)
+
+
+def _clean(value: str | None) -> str:
+    if not value:
+        return ""
+    return re.sub(r"\s+", " ", value.replace("\xa0", " ")).strip()
+
+
+def _text(node) -> str | None:
+    if node is None:
+        return None
+    value = _clean(node.get_text(" ", strip=True))
+    return value or None
+
+
+def _attr(node, name: str) -> str | None:
+    if node is None:
+        return None
+    value = node.get(name)
+    if isinstance(value, list):
+        value = " ".join(value)
+    value = _clean(value)
+    return value or None
+
+
+def _first_text(soup: BeautifulSoup, selectors: tuple[str, ...]) -> str | None:
+    for selector in selectors:
+        node = soup.select_one(selector)
+        value = _text(node)
+        if value:
+            return value
+    return None
+
+
+def _normalize_digits(value: str) -> str:
+    return value.translate(_ARABIC_DIGITS)
+
+
+def _parse_money(value: str | None) -> tuple[str | None, str | None]:
+    """Return (amount, currency) from strings such as 'AED 1,234.50'."""
+    if not value:
+        return None, None
+    normalized = _normalize_digits(_clean(value))
+    currency_match = _CURRENCY_RE.search(normalized)
+    currency = None
+    if currency_match:
+        currency = currency_match.group(1) or "AED"
+        currency = currency.upper()
+
+    match = _MONEY_RE.search(normalized)
+    if not match:
+        return None, currency
+    raw_amount = match.group(1).replace(",", "")
+    try:
+        amount = Decimal(raw_amount)
+    except InvalidOperation:
+        return None, currency
+    return f"{amount:.2f}", currency
+
+
+def _json_after_key(text: str, key: str):
+    """Extract a JSON object/array that follows '"key":' in a JS blob.
+
+    Amazon embeds a JS object where some values are concatenated strings, so
+    the whole object is not valid JSON. The interesting variant maps are valid
+    JSON on their own, so we extract just those sub-values.
+    """
+    match = re.search(r'"%s"\s*:\s*' % re.escape(key), text)
+    if not match:
+        return None
+    index = match.end()
+    while index < len(text) and text[index] not in "[{":
+        index += 1
+    if index >= len(text):
+        return None
+
+    start = index
+    depth = 0
+    in_string = False
+    escaped = False
+    for pos in range(start, len(text)):
+        char = text[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        else:
+            if char == '"':
+                in_string = True
+            elif char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start : pos + 1]
+                    try:
+                        return json.loads(candidate)
+                    except json.JSONDecodeError:
+                        return None
+    return None
+
+
+def _pretty_dimension(key: str) -> str:
+    key = key.removesuffix("_name")
+    return key.replace("_", " ").title()
+
+
+def _extract_images(soup: BeautifulSoup) -> list[str]:
+    image = soup.select_one("#landingImage")
+    if image is None:
+        return []
+    raw = image.get("data-a-dynamic-image")
+    if raw:
+        try:
+            mapping = json.loads(raw)
+        except json.JSONDecodeError:
+            mapping = {}
+        if isinstance(mapping, dict):
+            ordered = sorted(
+                mapping.items(),
+                key=lambda item: (item[1][0] * item[1][1]) if isinstance(item[1], list) else 0,
+                reverse=True,
+            )
+            urls: list[str] = []
+            for url, _ in ordered:
+                if url not in urls:
+                    urls.append(url)
+            if urls:
+                return urls[:10]
+    for attribute in ("data-old-hires", "src"):
+        value = image.get(attribute)
+        if value:
+            return [value]
+    return []
+
+
+def _extract_rating(soup: BeautifulSoup) -> Rating:
+    value: float | None = None
+    popover = soup.select_one("#acrPopover")
+    title = _attr(popover, "title")
+    if title:
+        match = re.search(r"([\d.]+)\s+out of\s+5", title)
+        if match:
+            value = float(match.group(1))
+    if value is None:
+        alt = soup.select_one("span.a-icon-alt")
+        alt_text = _text(alt)
+        if alt_text:
+            match = re.search(r"([\d.]+)\s+out of\s+5", alt_text)
+            if match:
+                value = float(match.group(1))
+
+    count: int | None = None
+    count_text = _text(soup.select_one("#acrCustomerReviewText"))
+    if count_text:
+        digits = re.sub(r"[^\d]", "", _normalize_digits(count_text))
+        if digits:
+            count = int(digits)
+    return Rating(value=value, count=count)
+
+
+def _extract_availability(soup: BeautifulSoup) -> str:
+    text = _first_text(soup, ("#availability", "#outOfStock", "#availability_feature_div"))
+    if not text:
+        return "unknown"
+    lowered = text.lower()
+    if "currently unavailable" in lowered or "out of stock" in lowered or "unavailable" in lowered:
+        return "out_of_stock"
+    if "left in stock" in lowered or "only" in lowered:
+        return "limited"
+    if "in stock" in lowered or "available" in lowered:
+        return "in_stock"
+    return "unknown"
+
+
+def _extract_seller(soup: BeautifulSoup) -> tuple[str | None, str | None]:
+    seller = _first_text(soup, ("#sellerProfileTriggerId", "#merchant-info"))
+    if not seller:
+        merchant = _first_text(soup, ("#merchantInfoFeature_feature_div",))
+        if merchant:
+            seller = re.sub(r"^Sold by\s+", "", merchant, flags=re.IGNORECASE).strip()
+            seller = re.sub(r"\s+Sold by.*$", "", seller, flags=re.IGNORECASE).strip() or None
+
+    fulfilled_by = None
+    fulfiller = _first_text(soup, ("#fulfillerInfoFeature_feature_div",))
+    if fulfiller:
+        fulfilled_by = re.sub(
+            r"^(Fulfilled by|Ships from)\s+", "", fulfiller, flags=re.IGNORECASE
+        ).strip()
+        fulfilled_by = re.sub(
+            r"\s+(Fulfilled by|Ships from|Sold by).*$",
+            "",
+            fulfilled_by,
+            flags=re.IGNORECASE,
+        ).strip() or None
+        if fulfilled_by:
+            words = fulfilled_by.split()
+            deduped: list[str] = []
+            for word in words:
+                if not deduped or deduped[-1].lower() != word.lower():
+                    deduped.append(word)
+            fulfilled_by = " ".join(deduped)
+
+    return seller, fulfilled_by
+
+
+def _extract_swatches(soup: BeautifulSoup) -> tuple[dict[str, dict[str, dict[str, str | None]]], dict[tuple[str, str], str]]:
+    swatches: dict[str, dict[str, dict[str, str | None]]] = {}
+    value_images: dict[tuple[str, str], str] = {}
+
+    for row in soup.select('div[id^="inline-twister-row-"]'):
+        row_id = row.get("id") or ""
+        dimension = row_id.replace("inline-twister-row-", "")
+        if not dimension:
+            continue
+        for item in row.select("li[data-asin], li[data-defaultasin]"):
+            asin = item.get("data-asin") or item.get("data-defaultasin")
+            if not asin or not re.fullmatch(r"[A-Z0-9]{10}", asin):
+                continue
+            image = item.select_one("img")
+            label = _attr(image, "alt") or _text(item)
+            image_url = _attr(image, "src")
+            if not image_url:
+                style = item.get("style") or ""
+                match = re.search(r"url\(([^)]+)\)", style)
+                if match:
+                    image_url = match.group(1).strip("'\" ")
+            swatches.setdefault(asin, {})[dimension] = {
+                "label": label,
+                "image": image_url,
+            }
+            if label and image_url:
+                value_images[(dimension, label)] = image_url
+
+    return swatches, value_images
+
+
+def _extract_sorted_dimensions(soup: BeautifulSoup) -> dict[str, list[dict]]:
+    for script in soup.select("script[data-a-state]"):
+        raw_state = script.get("data-a-state")
+        if not raw_state:
+            continue
+        try:
+            state = json.loads(raw_state)
+        except json.JSONDecodeError:
+            continue
+        if state.get("key") != "desktop-twister-sort-filter-data":
+            continue
+        raw_data = script.string or script.get_text()
+        try:
+            data = json.loads(raw_data)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        sorted_dims = data.get("sortedDimValuesForAllDims")
+        if isinstance(sorted_dims, dict):
+            return sorted_dims
+    return {}
+
+
+def _selected_attributes_from_dom(soup: BeautifulSoup) -> dict[str, str]:
+    attributes: dict[str, str] = {}
+    for row in soup.select('div[id^="inline-twister-row-"]'):
+        row_id = row.get("id") or ""
+        dimension = row_id.replace("inline-twister-row-", "")
+        if not dimension:
+            continue
+        selected = row.select_one("li.a-selected, li[class*='selected']")
+        if selected is None:
+            continue
+        image = selected.select_one("img")
+        value = _attr(image, "alt") or _text(selected)
+        if value:
+            title = _text(row.select_one(".inline-twister-dim-title-value")) or _pretty_dimension(dimension)
+            attributes[title] = value
+    return attributes
+
+
+def _build_variant_options(
+    dimension_values: dict,
+    dimensions: list[str],
+    labels: dict[str, str],
+    swatches: dict[str, dict[str, dict[str, str | None]]],
+    value_images: dict[tuple[str, str], str],
+    current_asin: str,
+    selected_price: Money | None,
+    selected_image: str | None,
+) -> tuple[list[VariantOption], dict[str, str]]:
+    options: list[VariantOption] = []
+    selected_attributes: dict[str, str] = {}
+
+    for asin, values in dimension_values.items():
+        if not isinstance(values, list):
+            continue
+        attributes: dict[str, str] = {}
+        for index, value in enumerate(values):
+            dimension = dimensions[index] if index < len(dimensions) else f"dimension_{index}"
+            label = labels.get(dimension) or _pretty_dimension(dimension)
+            attributes[label] = str(value)
+        if asin == current_asin:
+            selected_attributes = attributes
+
+        swatch_image = None
+        for dimension, info in swatches.get(asin, {}).items():
+            if info.get("image"):
+                swatch_image = info["image"]
+                break
+        if not swatch_image:
+            for (dimension, value), image in value_images.items():
+                if value in attributes.values():
+                    swatch_image = image
+                    break
+
+        is_selected = asin == current_asin
+        options.append(
+            VariantOption(
+                asin=asin,
+                attributes=attributes,
+                swatch_image_url=swatch_image,
+                price=selected_price if is_selected else None,
+                image=selected_image if is_selected else None,
+                selected=is_selected,
+            )
+        )
+
+    options.sort(key=lambda option: (not option.selected, option.asin))
+    return options, selected_attributes
+
+
+def _build_variant_dimensions(
+    sorted_dims: dict[str, list[dict]],
+    dimension_values: dict,
+    dimensions: list[str],
+    labels: dict[str, str],
+    selected_attributes: dict[str, str],
+) -> list[VariantDimension]:
+    result: list[VariantDimension] = []
+    keys = dimensions or list(sorted_dims.keys())
+
+    for key in keys:
+        label = labels.get(key) or _pretty_dimension(key)
+        values: list[VariantDimensionValue] = []
+        seen: set[str] = set()
+
+        for item in sorted_dims.get(key, []) or []:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("dimensionValueDisplayText") or item.get("value")
+            if not value:
+                continue
+            value = str(value)
+            if value in seen:
+                continue
+            seen.add(value)
+            values.append(
+                VariantDimensionValue(
+                    value=value,
+                    asin=item.get("defaultAsin"),
+                    selected=item.get("dimensionValueState") == "SELECTED"
+                    or selected_attributes.get(label) == value,
+                )
+            )
+
+        if not values and dimension_values:
+            index = keys.index(key) if key in keys else -1
+            if index >= 0:
+                for vals in dimension_values.values():
+                    if isinstance(vals, list) and index < len(vals):
+                        value = str(vals[index])
+                        if value not in seen:
+                            seen.add(value)
+                            values.append(
+                                VariantDimensionValue(
+                                    value=value,
+                                    selected=selected_attributes.get(label) == value,
+                                )
+                            )
+
+        if values:
+            result.append(VariantDimension(key=key, label=label, values=values))
+    return result
+
+
+def _has_block_markers(html: str) -> bool:
+    return any(marker in html for marker in _BLOCK_MARKERS)
+
+
+def parse_product(html: str, parsed: ParsedUrl) -> ProductResponse:
+    if not html or len(html) < 500:
+        raise ParseError("Amazon returned an empty or truncated page")
+
+    soup = BeautifulSoup(html, "html.parser")
+    title = _first_text(soup, ("#productTitle", "meta[name='title']"))
+    if not title:
+        if _has_block_markers(html):
+            raise ParseError("Amazon returned a bot/automated-access page instead of a product page")
+        raise ParseError("Product title was not found in the page")
+
+    current_asin = (
+        _attr(soup.select_one("input#ASIN"), "value")
+        or _attr(soup.select_one('input[name="ASIN"]'), "value")
+        or _attr(soup.select_one("#ASIN"), "value")
+    )
+    twister_pos = html.find("twister-js-init-dpx-data")
+    twister_segment = (
+        html[twister_pos : twister_pos + 50000] if twister_pos >= 0 else html
+    )
+    if not current_asin or not re.fullmatch(r"[A-Z0-9]{10}", current_asin):
+        match = re.search(r"landingAsin=([A-Z0-9]{10})", twister_segment) or re.search(
+            r"landingAsin=([A-Z0-9]{10})", html
+        )
+        current_asin = match.group(1) if match else parsed.asin
+
+    parent_match = re.search(r"parentAsin=([A-Z0-9]{10})", twister_segment) or re.search(
+        r"parentAsin=([A-Z0-9]{10})", html
+    )
+    parent_asin = parent_match.group(1) if parent_match else None
+    if not parent_asin:
+        parent_asin = _attr(soup.select_one("input#parentAsin"), "value") or current_asin
+
+    dimension_values = _json_after_key(html, "dimensionValuesDisplayData") or {}
+    dimensions = _json_after_key(html, "dimensions") or []
+    labels = _json_after_key(html, "variationDisplayLabels") or {}
+    if not isinstance(dimension_values, dict):
+        dimension_values = {}
+    if not isinstance(dimensions, list):
+        dimensions = []
+    if not isinstance(labels, dict):
+        labels = {}
+
+    sorted_dims = _extract_sorted_dimensions(soup)
+    swatches, value_images = _extract_swatches(soup)
+
+    # Price: the buy-box hidden inputs are the most reliable for the selected ASIN.
+    amount = _attr(
+        soup.select_one('input[name="items[0.base][customerVisiblePrice][amount]"]'),
+        "value",
+    )
+    currency = _attr(
+        soup.select_one('input[name="items[0.base][customerVisiblePrice][currencyCode]"]'),
+        "value",
+    )
+    if not amount:
+        raw_price = _first_text(
+            soup,
+            (
+                "#corePrice_feature_div .a-offscreen",
+                "#corePrice_feature_div .priceToPay .a-offscreen",
+                "#priceblock_ourprice",
+                "#priceblock_dealprice",
+                "#tp_price_block_total_price_ww .a-offscreen",
+            ),
+        )
+        parsed_amount, parsed_currency = _parse_money(raw_price)
+        amount = parsed_amount
+        currency = currency or parsed_currency
+
+    list_amount = None
+    raw_list = _first_text(
+        soup,
+        (
+            "#corePriceDisplay_desktop_feature_div .a-text-price .a-offscreen",
+            "#corePriceDisplay_desktop_feature_div .basisPrice .a-offscreen",
+            "#listPrice",
+            ".basisPrice .a-offscreen",
+        ),
+    )
+    parsed_list, list_currency = _parse_money(raw_list)
+    list_amount = parsed_list
+    currency = currency or list_currency
+
+    if amount:
+        try:
+            amount = f"{Decimal(amount):.2f}"
+        except InvalidOperation:
+            amount = None
+    if list_amount:
+        try:
+            list_amount = f"{Decimal(list_amount):.2f}"
+        except InvalidOperation:
+            list_amount = None
+
+    price = None
+    if amount or list_amount:
+        price = Money(
+            amount=amount,
+            currency=(currency or parsed.currency or "AED").upper(),
+            list_amount=list_amount,
+        )
+
+    images = _extract_images(soup)
+    rating = _extract_rating(soup)
+    availability = _extract_availability(soup)
+    seller, fulfilled_by = _extract_seller(soup)
+
+    options, selected_attributes = _build_variant_options(
+        dimension_values=dimension_values,
+        dimensions=dimensions,
+        labels=labels,
+        swatches=swatches,
+        value_images=value_images,
+        current_asin=current_asin,
+        selected_price=price,
+        selected_image=images[0] if images else None,
+    )
+    if not selected_attributes:
+        selected_attributes = _selected_attributes_from_dom(soup)
+
+    variant_dimensions = _build_variant_dimensions(
+        sorted_dims=sorted_dims,
+        dimension_values=dimension_values,
+        dimensions=dimensions,
+        labels=labels,
+        selected_attributes=selected_attributes,
+    )
+
+    complete = bool(dimension_values)
+    if not options and sorted_dims:
+        # Fallback: one representative ASIN per dimension value. This is not a
+        # full combination matrix, but it still gives the UI something to show.
+        for key, items in sorted_dims.items():
+            label = labels.get(key) or _pretty_dimension(key)
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                value = item.get("dimensionValueDisplayText")
+                asin = item.get("defaultAsin")
+                if not value or not asin:
+                    continue
+                info = swatches.get(asin, {}).get(key, {})
+                options.append(
+                    VariantOption(
+                        asin=asin,
+                        attributes={label: str(value)},
+                        swatch_image_url=info.get("image"),
+                    )
+                )
+        complete = False
+
+    return ProductResponse(
+        requested_asin=parsed.asin,
+        parent_asin=parent_asin,
+        marketplace=parsed.marketplace,
+        url=f"https://www.amazon.ae/dp/{current_asin}",
+        selected=SelectedVariant(
+            asin=current_asin,
+            title=title,
+            url=f"https://www.amazon.ae/dp/{current_asin}",
+            price=price,
+            availability=availability,
+            rating=rating,
+            images=images,
+            seller=seller,
+            fulfilled_by=fulfilled_by,
+            attributes=selected_attributes,
+        ),
+        variant_dimensions=variant_dimensions,
+        variant_options=options,
+        variant_options_complete=complete,
+        enrichment="none",
+        fetched_at=datetime.now(timezone.utc).isoformat(),
+    )

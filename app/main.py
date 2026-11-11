@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+from app.admin.config_store import ConfigStore
+from app.admin.routes import router as admin_router
+from app.config import Settings
+from app.errors import AppError, NotImplementedFeatureError
+from app.fetchers.base import Fetcher
+from app.fetchers.curl import CurlFetcher
+from app.fetchers.mock import MockFetcher
+from app.models import (
+    EgressListResponse,
+    HealthResponse,
+    ImportRequest,
+    ImportResponse,
+    JobView,
+    ProductResponse,
+    ResolveRequest,
+)
+from app.parser.url import parse_amazon_url
+from app.services.cache import ProductCache
+from app.services.block_probe import BlockProbeStore
+from app.services.jobs import JobManager
+from app.services.product import ProductService
+from app.services.stats import Stats
+from app.services.usage import UsageStore
+
+logger = logging.getLogger(__name__)
+
+
+def _build_fetcher(
+    settings: Settings,
+    config_store: ConfigStore | None = None,
+    usage: UsageStore | None = None,
+) -> Fetcher:
+    if settings.fetch_backend == "mock":
+        fixture = Path("tests/fixtures/amazon_ae_product.html.gz")
+        return MockFetcher(fixture)
+    return CurlFetcher(settings, config_store=config_store, usage=usage)
+
+
+def _product_json(product: ProductResponse) -> dict[str, Any]:
+    return product.model_dump(mode="json")
+
+
+def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None):
+    from fastapi import FastAPI
+
+    settings = settings or Settings()
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+    @asynccontextmanager
+    async def lifespan(app):
+        cache = ProductCache(settings.database_path)
+        usage = UsageStore(settings.usage_database_path)
+        block_probes = BlockProbeStore(settings.block_probe_db_path)
+        config_store = ConfigStore(
+            settings.egress_config_path,
+            allow_remote_proxy=settings.allow_remote_proxy,
+        )
+        stats = Stats()
+        active_fetcher = fetcher or _build_fetcher(settings, config_store, usage)
+        service = ProductService(active_fetcher, cache, stats, settings)
+        jobs = JobManager(service, stats, settings)
+        app.state.settings = settings
+        app.state.cache = cache
+        app.state.usage = usage
+        app.state.block_probes = block_probes
+        app.state.config_store = config_store
+        app.state.stats = stats
+        app.state.fetcher = active_fetcher
+        app.state.service = service
+        app.state.jobs = jobs
+        discover = getattr(active_fetcher, "discover_exit_ips", None)
+        if discover is not None:
+            try:
+                summary = await asyncio.wait_for(discover(), timeout=120)
+                logger.info("exit discovery %s", summary)
+            except Exception:  # noqa: BLE001 - keep serving with port-based exits
+                logger.exception("exit discovery failed; using port-based exits")
+        logger.info("service started backend=%s cache=%s", settings.fetch_backend, settings.database_path)
+        try:
+            yield
+        finally:
+            await jobs.close()
+            await active_fetcher.close()
+            usage.close()
+            cache.close()
+            logger.info("service stopped")
+
+    app = FastAPI(
+        title="Amazon.ae Product Resolver",
+        version="0.1.0",
+        description=(
+            "Self-hosted, API-only Amazon.ae resolver.\n\n"
+            "`POST /v1/products/resolve` fetches **one** Amazon.ae product page and "
+            "returns the selected variant's price/title/rating/images plus the "
+            "variant option labels, ASINs and swatch images from that same page. "
+            "No child pages are fetched for unselected variants.\n\n"
+            "Interactive docs: `/docs` (Swagger UI) and `/redoc` (ReDoc). "
+            "Machine-readable schema: `/openapi.json`. "
+            "Offline copy: `docs/openapi.json`. Human guide: `docs/API.md`."
+        ),
+        openapi_tags=[
+            {
+                "name": "products",
+                "description": "Resolve, fetch and cache Amazon.ae products.",
+            },
+            {"name": "jobs", "description": "Async fetch job status."},
+            {"name": "system", "description": "Health, egresses and service info."},
+            {"name": "admin", "description": "Egress configuration, testing and usage history."},
+        ],
+        servers=[
+            {"url": "http://127.0.0.1:8000", "description": "Local development"},
+        ],
+        lifespan=lifespan,
+    )
+
+    @app.exception_handler(AppError)
+    async def app_error_handler(_request: Request, exc: AppError):
+        headers = {}
+        if exc.retry_after:
+            headers["Retry-After"] = str(exc.retry_after)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retry_after": exc.retry_after,
+                }
+            },
+            headers=headers,
+        )
+
+    async def require_api_key(
+        request: Request,
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> None:
+        expected = request.app.state.settings.api_key
+        if expected and x_api_key != expected:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+    router = APIRouter(prefix="/v1", dependencies=[Depends(require_api_key)])
+
+    @app.get("/", tags=["system"], summary="Service info")
+    async def index():
+        return {
+            "name": "amazon-ae-mvp",
+            "version": "0.1.0",
+            "docs": "/docs",
+            "redoc": "/redoc",
+            "openapi": "/openapi.json",
+            "architecture": "/architecture",
+            "admin_ui": "http://127.0.0.1:3000",
+            "admin_api": "/admin/api/overview",
+            "health": "/healthz",
+            "description": "One page fetch: selected variant + variant option labels/swatches.",
+        }
+
+    @app.get("/architecture", include_in_schema=False)
+    async def architecture_page():
+        path = Path(__file__).resolve().parents[1] / "docs" / "architecture.html"
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Architecture page not found")
+        return FileResponse(path, media_type="text/html")
+
+    @app.get("/api-guide", include_in_schema=False)
+    async def api_guide():
+        path = Path(__file__).resolve().parents[1] / "docs" / "API.md"
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="API guide not found")
+        return FileResponse(path, media_type="text/markdown")
+
+    @app.get("/healthz", tags=["system"], response_model=HealthResponse, summary="Health and runtime stats")
+    async def healthz(request: Request):
+        return {
+            "status": "ok",
+            "backend": request.app.state.settings.fetch_backend,
+            "cache_entries": request.app.state.cache.count(),
+            "stats": request.app.state.stats.snapshot(),
+            "egresses": request.app.state.fetcher.snapshot(),
+        }
+
+    @router.get(
+        "/egresses",
+        tags=["system"],
+        response_model=EgressListResponse,
+        summary="List egress health, cooldown and request counts",
+    )
+    async def egresses(request: Request):
+        return {"egresses": request.app.state.fetcher.snapshot()}
+
+    @router.post(
+        "/products/resolve",
+        tags=["products"],
+        response_model=ProductResponse,
+        summary="Resolve an Amazon.ae product/variant URL",
+        description=(
+            "Validates the URL, extracts the ASIN, and fetches exactly one product page. "
+            "Returns 200 when the fetch finishes within `wait_ms`; otherwise returns "
+            "202 with a `job_id` that can be polled via `/v1/jobs/{job_id}`.\n\n"
+            "Set `wait_ms=0` to always return a job immediately. "
+            "`enrich_variants=true` is not implemented and returns 501."
+        ),
+        responses={
+            200: {"description": "Product resolved (cache hit or fresh fetch)."},
+            202: {"model": JobView, "description": "Fetch still running; poll the job."},
+            422: {"description": "Invalid or unsupported URL."},
+            502: {"description": "Amazon returned an unparseable/upstream error."},
+            503: {"description": "All egresses are blocked/cooling; see Retry-After."},
+            504: {"description": "Upstream fetch timed out."},
+        },
+    )
+    async def resolve_product(payload: ResolveRequest, request: Request):
+        if payload.enrich_variants:
+            raise NotImplementedFeatureError(
+                "Variant price/image enrichment is intentionally not part of the MVP. "
+                "Fetch the selected variant URL instead."
+            )
+
+        parsed = parse_amazon_url(payload.url)
+        service: ProductService = request.app.state.service
+        stats: Stats = request.app.state.stats
+
+        if not payload.refresh:
+            cached = service.get_cached(parsed)
+            if cached is not None:
+                stats.cache_hits += 1
+                return JSONResponse(
+                    status_code=200,
+                    content=_product_json(cached),
+                    headers={"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
+                )
+
+        job = request.app.state.jobs.submit(str(payload.url), refresh=payload.refresh)
+        wait_ms = payload.wait_ms
+        if wait_ms is None:
+            wait_ms = request.app.state.settings.wait_ms_default
+        wait_ms = min(wait_ms, request.app.state.settings.wait_ms_max)
+
+        if wait_ms > 0:
+            try:
+                await asyncio.wait_for(job.done.wait(), timeout=wait_ms / 1000)
+            except asyncio.TimeoutError:
+                pass
+
+        if job.status == "succeeded" and job.result is not None:
+            return JSONResponse(
+                status_code=200,
+                content=_product_json(job.result),
+                headers={"X-Cache": "MISS", "X-ASIN": job.result.requested_asin},
+            )
+        if job.status == "failed":
+            if isinstance(job.exception, AppError):
+                raise job.exception
+            raise HTTPException(status_code=500, detail=job.error or "Unknown job failure")
+
+        return JSONResponse(
+            status_code=202,
+            content=job.view(),
+            headers={"Location": f"/v1/jobs/{job.id}"},
+        )
+
+    @router.get(
+        "/jobs/{job_id}",
+        tags=["jobs"],
+        response_model=JobView,
+        summary="Get a fetch job",
+        responses={404: {"description": "Job not found or purged."}},
+    )
+    async def get_job(job_id: str, request: Request):
+        job = request.app.state.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job.view()
+
+    @router.get(
+        "/products/{asin}",
+        tags=["products"],
+        response_model=ProductResponse,
+        summary="Get a cached product by ASIN",
+        responses={404: {"description": "Product is not in the cache."}},
+    )
+    async def get_product(
+        asin: str,
+        request: Request,
+        marketplace: str = Query(default="amazon.ae", description="Only amazon.ae is supported."),
+    ):
+        if marketplace != "amazon.ae":
+            raise HTTPException(status_code=422, detail="Only amazon.ae is supported")
+        parsed = parse_amazon_url(f"https://www.amazon.ae/dp/{asin}")
+        cached = request.app.state.service.get_cached(parsed)
+        if cached is None:
+            raise HTTPException(status_code=404, detail="Product is not in cache")
+        request.app.state.stats.cache_hits += 1
+        return JSONResponse(
+            status_code=200,
+            content=_product_json(cached),
+            headers={"X-Cache": "HIT"},
+        )
+
+    @router.post(
+        "/products/import",
+        tags=["products"],
+        status_code=202,
+        response_model=ImportResponse,
+        summary="Queue multiple product URLs",
+        description="Validates and queues up to 50 Amazon.ae URLs. Poll each job via `/v1/jobs/{job_id}`.",
+        responses={422: {"description": "One or more URLs are invalid/unsupported."}},
+    )
+    async def import_products(payload: ImportRequest, request: Request):
+        parsed_urls = [parse_amazon_url(url) for url in payload.urls]
+        jobs = [
+            request.app.state.jobs.submit(str(parsed.original_url), refresh=payload.refresh)
+            for parsed in parsed_urls
+        ]
+        return {
+            "jobs": [
+                {"job_id": job.id, "status": job.status, "url": job.url, "asin": parsed.asin}
+                for job, parsed in zip(jobs, parsed_urls)
+            ]
+        }
+
+    app.include_router(router)
+    app.include_router(admin_router)
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    _settings = Settings()
+    uvicorn.run("app.main:app", host=_settings.host, port=_settings.port, reload=False)

@@ -1,0 +1,668 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Amazon.ae Resolver — System Design</title>
+  <style>
+    :root {
+      --bg: #0a0e13;
+      --panel: #101720;
+      --panel-2: #0d141c;
+      --line: #223040;
+      --line-2: #2d3e52;
+      --text: #e6edf3;
+      --muted: #8b98a9;
+      --dim: #64748b;
+      --amber: #f5a623;
+      --teal: #2dd4bf;
+      --purple: #a78bfa;
+      --green: #34d399;
+      --red: #f87171;
+      --blue: #60a5fa;
+      --shadow: 0 20px 50px rgba(0, 0, 0, .35);
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--text);
+      background:
+        radial-gradient(1000px 500px at 15% -10%, #172330 0, transparent 60%),
+        radial-gradient(800px 400px at 100% 10%, #1b1a2e 0, transparent 55%),
+        var(--bg);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+      line-height: 1.55;
+    }
+
+    a { color: var(--teal); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: .88em;
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 40px 24px 80px; }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      color: var(--teal);
+      border: 1px solid #1f4d4a;
+      background: #0d2422;
+      border-radius: 999px;
+      padding: 6px 12px;
+    }
+    .eyebrow::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 4px rgba(52, 211, 153, .12);
+    }
+
+    h1 {
+      font-size: clamp(34px, 5vw, 58px);
+      line-height: 1.08;
+      letter-spacing: -.03em;
+      margin: 18px 0 12px;
+      max-width: 900px;
+    }
+    .lead {
+      color: var(--muted);
+      font-size: 18px;
+      max-width: 820px;
+      margin: 0;
+    }
+    .hero { padding: 18px 0 10px; }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-top: 28px;
+    }
+    .stat {
+      background: linear-gradient(180deg, #111a24, #0d141c);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 16px 16px 14px;
+    }
+    .stat b { display: block; font-size: 22px; letter-spacing: -.02em; }
+    .stat span { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+
+    .toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 32px 0 0;
+      padding: 10px;
+      border: 1px solid var(--line);
+      background: rgba(16, 23, 32, .65);
+      border-radius: 14px;
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 10px;
+      z-index: 5;
+    }
+    .toc a {
+      color: var(--muted);
+      font-size: 13px;
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+    .toc a:hover { color: var(--text); background: #172231; text-decoration: none; }
+
+    section { margin-top: 54px; scroll-margin-top: 80px; }
+    h2 {
+      font-size: 26px;
+      letter-spacing: -.02em;
+      margin: 0 0 6px;
+    }
+    .sub { color: var(--muted); margin: 0 0 22px; font-size: 15px; }
+
+    .card {
+      background: linear-gradient(180deg, #111a24, #0d141c);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow);
+    }
+    .card h3 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card p { margin: 6px 0 0; color: var(--muted); font-size: 13.5px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      letter-spacing: .04em;
+      border: 1px solid var(--line-2);
+      color: var(--muted);
+      background: #0b1118;
+      white-space: nowrap;
+    }
+    .pill.green { color: #b7f7d9; border-color: #1d5b45; background: #0c241c; }
+    .pill.amber { color: #ffe1a6; border-color: #6b4a16; background: #2a1e0a; }
+    .pill.red { color: #ffc4c4; border-color: #6b2626; background: #2a0f0f; }
+    .pill.purple { color: #ded0ff; border-color: #4c3b82; background: #19142a; }
+
+    .arch {
+      display: grid;
+      grid-template-columns: 1.15fr .95fr .85fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+    .arch-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: relative;
+    }
+    .col-label {
+      font-size: 11px;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+      color: var(--dim);
+      padding: 0 4px;
+    }
+    .arch-col:not(:last-child)::after {
+      content: "→";
+      position: absolute;
+      right: -16px;
+      top: 46%;
+      color: var(--line-2);
+      font-size: 22px;
+      font-weight: 300;
+    }
+    .node {
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: #0f1721;
+      padding: 15px;
+    }
+    .node .kicker {
+      font-size: 10.5px;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      color: var(--dim);
+      margin-bottom: 4px;
+    }
+    .node strong { display: block; font-size: 15px; letter-spacing: -.01em; }
+    .node small { color: var(--muted); display: block; margin-top: 4px; font-size: 12.5px; }
+    .node.teal { border-color: #1f4d4a; background: linear-gradient(180deg, #0e2322, #0c1a1c); }
+    .node.purple { border-color: #3d3266; background: linear-gradient(180deg, #17132a, #0f0d1c); }
+    .node.amber { border-color: #5b4318; background: linear-gradient(180deg, #211a0d, #141008); }
+    .node.orange { border-color: #6b3a13; background: linear-gradient(180deg, #24160d, #15100b); }
+    .node.green { border-color: #1d5b45; background: linear-gradient(180deg, #0d241d, #0b1815); }
+
+    .client-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .client-row .node { flex: 0 0 330px; }
+    .v-arrow { color: var(--line-2); font-size: 22px; }
+    .client-row .hint { color: var(--dim); font-size: 12.5px; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .egress-list { display: grid; gap: 6px; margin-top: 10px; }
+    .egress-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 9px;
+      border: 1px solid #233244;
+      background: #0b121a;
+      border-radius: 9px;
+      font-size: 12px;
+    }
+    .egress-row .name { color: #cfe3ff; }
+    .egress-row .port { color: var(--dim); font-family: ui-monospace, monospace; font-size: 11px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+    .dot.green { background: var(--green); box-shadow: 0 0 8px rgba(52,211,153,.5); }
+    .dot.amber { background: var(--amber); box-shadow: 0 0 8px rgba(245,166,35,.4); }
+    .dot.red { background: var(--red); box-shadow: 0 0 8px rgba(248,113,113,.4); }
+
+    .timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+    .timeline li {
+      display: grid;
+      grid-template-columns: 34px 1fr auto;
+      gap: 12px;
+      align-items: start;
+      background: #0e151e;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 13px 14px;
+    }
+    .timeline .num {
+      width: 26px; height: 26px; border-radius: 50%;
+      display: grid; place-items: center;
+      background: #13212d; border: 1px solid #284258;
+      color: var(--teal); font-size: 12px; font-weight: 700;
+    }
+    .timeline b { display: block; font-size: 14px; }
+    .timeline span { color: var(--muted); font-size: 12.5px; }
+    .timeline .time { color: var(--dim); font-family: ui-monospace, monospace; font-size: 11.5px; white-space: nowrap; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+
+    .flow-states {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .state {
+      border: 1px solid var(--line-2);
+      border-radius: 10px;
+      padding: 8px 11px;
+      font-size: 12px;
+      background: #0b121a;
+    }
+    .state.green { border-color: #1d5b45; color: #b7f7d9; background: #0c241c; }
+    .state.amber { border-color: #6b4a16; color: #ffe1a6; background: #2a1e0a; }
+    .state.red { border-color: #6b2626; color: #ffc4c4; background: #2a0f0f; }
+    .flow-arrow { color: var(--line-2); font-size: 18px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--dim); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; font-weight: 600; }
+    td code { color: #cfe3ff; }
+    tr:last-child td { border-bottom: none; }
+
+    .note {
+      border-left: 3px solid var(--amber);
+      background: #1a150b;
+      color: #f5ddb0;
+      padding: 12px 14px;
+      border-radius: 0 10px 10px 0;
+      font-size: 13px;
+    }
+    .note strong { color: #ffe4ae; }
+
+    .capacity {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .capacity .big {
+      border: 1px solid var(--line);
+      background: #0d141c;
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .capacity .big b { display: block; font-size: 24px; letter-spacing: -.03em; color: #d8f7ee; }
+    .capacity .big span { color: var(--dim); font-size: 11.5px; }
+
+    footer {
+      margin-top: 64px;
+      padding-top: 24px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      justify-content: space-between;
+      color: var(--dim);
+      font-size: 12.5px;
+    }
+    footer .links { display: flex; flex-wrap: wrap; gap: 14px; }
+
+    @media (max-width: 980px) {
+      .stats, .capacity { grid-template-columns: repeat(2, 1fr); }
+      .arch { grid-template-columns: 1fr; }
+      .arch-col:not(:last-child)::after { content: "↓"; right: auto; left: 50%; top: auto; bottom: -20px; }
+      .arch-col { margin-bottom: 12px; }
+      .client-row { flex-direction: column; align-items: flex-start; }
+      .client-row .node { flex: 1 1 auto; width: 100%; }
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .wrap { padding: 24px 14px 60px; }
+      .stats, .capacity { grid-template-columns: 1fr; }
+      .toc { position: static; }
+      .timeline li { grid-template-columns: 30px 1fr; }
+      .timeline .time { grid-column: 2; }
+    }
+    @media print {
+      body { background: #fff; color: #111; }
+      .toc, .eyebrow { display: none; }
+      .card, .node, .stat, .timeline li { box-shadow: none; background: #fff; border-color: #ddd; }
+      a { color: #0b5; }
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="eyebrow">MVP · self-hosted · API-only</div>
+    <h1>Amazon.ae Product Resolver</h1>
+    <p class="lead">
+      One product page per request. The selected variant's price, title, rating and images,
+      plus every variant option Amazon exposes on that page — labels, ASINs and swatch images.
+      No third-party scraping API and no full variant crawl.
+    </p>
+    <div class="stats">
+      <div class="stat"><b>1 page</b><span>per API request</span></div>
+      <div class="stat"><b>5–7 s</b><span>warm fetch target</span></div>
+      <div class="stat"><b>120 s</b><span>gap per exit IP</span></div>
+      <div class="stat"><b>600 s</b><span>product cache TTL</span></div>
+    </div>
+  </header>
+
+  <nav class="toc">
+    <a href="#architecture">Architecture</a>
+    <a href="#flow">Request flow</a>
+    <a href="#egress">Exit IPs &amp; blocking</a>
+    <a href="#data">Data model</a>
+    <a href="#capacity">Capacity</a>
+    <a href="#failures">Failure modes</a>
+    <a href="#api">API surface</a>
+    <a href="#decisions">Design decisions</a>
+  </nav>
+
+  <section id="architecture">
+    <h2>System architecture</h2>
+    <p class="sub">Everything runs on one Ubuntu host: FastAPI, the job queue, SQLite cache, curl fetcher, and local proxy ports.</p>
+
+    <div class="client-row">
+      <div class="node teal">
+        <div class="kicker">Client</div>
+        <strong>Your application / API consumer</strong>
+        <small><span class="mono">POST /v1/products/resolve</span> with an Amazon.ae URL</small>
+      </div>
+      <div class="v-arrow">↓</div>
+      <div class="hint">JSON over HTTP · optional <span class="mono">X-API-Key</span></div>
+    </div>
+
+    <div class="arch">
+      <div class="arch-col">
+        <div class="col-label">Control plane</div>
+        <div class="node teal">
+          <div class="kicker">FastAPI service</div>
+          <strong>API + validation + routing</strong>
+          <small>URL → ASIN · marketplace allow-list · API key · long-poll until <span class="mono">wait_ms</span></small>
+          <div class="chips">
+            <span class="pill green">200 / 202</span>
+            <span class="pill">X-Cache</span>
+            <span class="pill">Retry-After</span>
+          </div>
+        </div>
+        <div class="node">
+          <div class="kicker">Async job manager</div>
+          <strong>Job + singleflight</strong>
+          <small>One in-flight fetch per <span class="mono">marketplace:ASIN</span>; duplicate requests await the same task.</small>
+          <div class="chips">
+            <span class="pill">in-memory</span>
+            <span class="pill">1 h retention</span>
+          </div>
+        </div>
+        <div class="node">
+          <div class="kicker">Admin control</div>
+          <strong>/admin</strong>
+          <small>See proxy/exit configs, usage and cooldowns; add/test/disable/delete local proxy ports; discover real exit IPs. Writes YAML atomically and hot-reloads the fetcher.</small>
+          <div class="chips">
+            <span class="pill">hot reload</span>
+            <span class="pill">0600 + .bak</span>
+            <span class="pill">X-Admin-Token</span>
+          </div>
+        </div>
+        <div class="node green">
+          <div class="kicker">Storage</div>
+          <strong>SQLite</strong>
+          <small>Product cache keyed by <span class="mono">(asin, marketplace)</span>, plus persisted daily <span class="mono">egress_usage</span> counters.</small>
+          <div class="chips">
+            <span class="pill green">TTL 600 s</span>
+            <span class="pill">usage history</span>
+            <span class="pill">WAL mode</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="arch-col">
+        <div class="col-label">Fetch plane</div>
+        <div class="node purple">
+          <div class="kicker">Transport</div>
+          <strong>CurlFetcher</strong>
+          <small>System <span class="mono">curl</span> per request. Its TLS fingerprint is currently accepted where default Python HTTP clients get Amazon's block page.</small>
+          <div class="chips">
+            <span class="pill purple">per-IP lock</span>
+            <span class="pill purple">120 s gap / IP</span>
+            <span class="pill purple">300 req/day</span>
+          </div>
+        </div>
+        <div class="node amber">
+          <div class="kicker">Exit-IP pool</div>
+          <strong>Local SOCKS ports</strong>
+          <small>One port per VPN config. The service never parses VLESS/AnyTLS/Snell itself.</small>
+          <div class="egress-list">
+            <div class="egress-row"><span class="name"><span class="dot green"></span>UAE-1</span><span class="port">:10001</span></div>
+            <div class="egress-row"><span class="name"><span class="dot green"></span>US-3</span><span class="port">:10002</span></div>
+            <div class="egress-row"><span class="name"><span class="dot amber"></span>DE-1</span><span class="port">:10003</span></div>
+            <div class="egress-row"><span class="name"><span class="dot red"></span>TR-2</span><span class="port">cooldown</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arch-col">
+        <div class="col-label">Upstream</div>
+        <div class="node orange">
+          <div class="kicker">Amazon</div>
+          <strong>amazon.ae product page</strong>
+          <small>One HTML page: buy-box price, rating, images, twister JSON with variant ASINs/labels/swatches.</small>
+          <div class="chips">
+            <span class="pill amber">AED pricing</span>
+            <span class="pill amber">HTML → parser</span>
+          </div>
+        </div>
+        <div class="node">
+          <div class="kicker">Parser</div>
+          <strong>BeautifulSoup + twister JSON</strong>
+          <small>Extracts selected variant, price, list price, rating, availability, images and all variant options from the same response.</small>
+          <div class="chips">
+            <span class="pill">selected first</span>
+            <span class="pill">no child fetches</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note" style="margin-top:16px">
+      <strong>Key constraint:</strong> the price and availability are whatever Amazon serves to the selected exit IP.
+      A non-UAE exit can show international-shipping or “currently unavailable” data. Keep a UAE exit for UAE-local pricing.
+    </div>
+  </section>
+
+  <section id="flow">
+    <h2>Request flow</h2>
+    <p class="sub">One endpoint does the whole path. The API holds the HTTP request up to <span class="mono">wait_ms</span> (default 25 s), then returns a job if needed.</p>
+    <ol class="timeline">
+      <li><div class="num">1</div><div><b>Validate URL and extract ASIN</b><span>Only <span class="mono">amazon.ae</span> hosts. Supports <span class="mono">/dp/</span>, <span class="mono">/gp/product/</span>, <span class="mono">/gp/aw/d/</span> and <span class="mono">?asin=</span>. Rejects short links and embedded credentials.</span></div><div class="time">&lt; 1 ms</div></li>
+      <li><div class="num">2</div><div><b>Cache lookup</b><span><span class="mono">(asin, marketplace)</span> with 600 s TTL. A hit returns immediately with <span class="mono">X-Cache: HIT</span>.</span></div><div class="time">&lt; 1 ms</div></li>
+      <li><div class="num">3</div><div><b>Create or join a job</b><span>Singleflight prevents duplicate concurrent fetches for the same ASIN. The HTTP caller waits up to <span class="mono">wait_ms</span>.</span></div><div class="time">0–25 s</div></li>
+      <li><div class="num">4</div><div><b>Pick a healthy exit IP</b><span>Prefer <span class="mono">geo=AE</span>, then least-recently-used. Per-exit-IP lock enforces the 120 s jittered gap and daily budget.</span></div><div class="time">0–120 s</div></li>
+      <li><div class="num">5</div><div><b>Fetch one product page</b><span>System curl through the local SOCKS port. <span class="mono">--compressed</span>, browser-like headers, 45 s max.</span></div><div class="time">5–7 s warm</div></li>
+      <li><div class="num">6</div><div><b>Detect block / timeout</b><span>Amazon “automated access” page, AWS WAF challenge, CAPTCHA, 202/429/503. Mark that exit IP cooling and try the next one.</span></div><div class="time">0–30 s</div></li>
+      <li><div class="num">7</div><div><b>Parse and normalize</b><span>Buy-box hidden inputs → price; <span class="mono">#productTitle</span>; rating; landing images; twister JSON → variant options; swatches from the DOM.</span></div><div class="time">~150 ms</div></li>
+      <li><div class="num">8</div><div><b>Cache and respond</b><span>Write the normalized product, return 200. If the wait expired, return 202 with a <span class="mono">job_id</span>; poll <span class="mono">/v1/jobs/{id}</span>.</span></div><div class="time">&lt; 1 ms</div></li>
+    </ol>
+  </section>
+
+  <section id="egress">
+    <h2>Exit IPs and blocking</h2>
+    <p class="sub">Pacing, cookies and cooldown are per real exit IP, not per proxy port. Ports that share an IP share one budget.</p>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="flow-states">
+        <span class="state green">Healthy</span><span class="flow-arrow">→</span>
+        <span class="state">In use (locked)</span><span class="flow-arrow">→</span>
+        <span class="state amber">Blocked / WAF</span><span class="flow-arrow">→</span>
+        <span class="state red">Cooldown 30 min</span><span class="flow-arrow">→</span>
+        <span class="state green">Healthy</span>
+      </div>
+      <p style="margin-top:12px">A block also increments <span class="mono">blocks</span> and sets <span class="mono">last_error</span>. The next request tries a different exit IP. If every exit IP is cooling or over budget, the API returns <span class="mono">503 ALL_EGRESSES_BLOCKED</span> with <span class="mono">Retry-After</span>.</p>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Per-exit-IP rules</h3>
+        <table>
+          <tr><td>Minimum gap</td><td><code>120 s</code> + jitter, per exit IP</td></tr>
+          <tr><td>Daily budget</td><td><code>150</code> requests per IP (port budget 300)</td></tr>
+          <tr><td>Cooldown after block</td><td><code>15 min → 1 h → 6 h → 24 h</code></td></tr>
+          <tr><td>Concurrency</td><td>1 request per exit IP</td></tr>
+          <tr><td>Cookies</td><td>one jar per exit IP; deleted on block</td></tr>
+          <tr><td>Retirement</td><td>after 4 consecutive blocks</td></tr>
+          <tr><td>Preferred geo</td><td><code>AE</code>, then others</td></tr>
+        </table>
+      </div>
+      <div class="card">
+        <h3>Block signals</h3>
+        <ul style="margin:8px 0 0 18px; padding:0; color:var(--muted); font-size:13px; line-height:1.9">
+          <li><span class="mono">api-services-support@amazon.com</span></li>
+          <li>“To discuss automated access to Amazon data”</li>
+          <li><span class="mono">awsWafCookieDomainList</span> / <span class="mono">challenge-container</span></li>
+          <li>“Enter the characters you see below”</li>
+          <li>HTTP <span class="mono">202</span>, <span class="mono">429</span>, <span class="mono">503</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="data">
+    <h2>Core data model</h2>
+    <p class="sub">The API response is the contract; the cache stores the same normalized object.</p>
+    <div class="grid-3">
+      <div class="card">
+        <h3><span class="pill green">ProductResponse</span></h3>
+        <p><span class="mono">requested_asin · parent_asin · marketplace · url · selected · variant_dimensions · variant_options · variant_options_complete · enrichment · fetched_at · cache_hit · latency_ms</span></p>
+      </div>
+      <div class="card">
+        <h3><span class="pill amber">SelectedVariant</span></h3>
+        <p><span class="mono">asin · title · url · price {amount, currency, list_amount} · availability · rating {value, count} · images[] · seller · fulfilled_by · attributes</span></p>
+      </div>
+      <div class="card">
+        <h3><span class="pill purple">VariantOption</span></h3>
+        <p><span class="mono">asin · attributes · swatch_image_url · price (selected only) · image (selected only) · selected</span></p>
+      </div>
+      <div class="card">
+        <h3><span class="pill">VariantDimension</span></h3>
+        <p><span class="mono">key · label · values [{value, asin, selected}]</span> — convenient for building selects and swatch grids.</p>
+      </div>
+      <div class="card">
+        <h3><span class="pill">Job</span></h3>
+        <p><span class="mono">job_id · status (queued/running/succeeded/failed) · created_at · started_at · finished_at · result · error</span></p>
+      </div>
+      <div class="card">
+        <h3><span class="pill">EgressStatus</span></h3>
+        <p><span class="mono">name · geo · available · cooldown_remaining_seconds · requests_today · daily_budget · successes · blocks · last_latency_ms · last_status</span></p>
+      </div>
+    </div>
+  </section>
+
+  <section id="capacity">
+    <h2>Capacity math</h2>
+    <p class="sub">The MVP is sized for 10–100 products/day, with 5–10 variants per product.</p>
+    <div class="capacity">
+      <div class="big"><b>10 × 300</b><span>= 3,000 page loads/day across ten egresses</span></div>
+      <div class="big"><b>100/day</b><span>peak products = ~3% of the daily budget</span></div>
+      <div class="big"><b>120 s</b><span>gives 1 request/2 min per exit IP; 50 IPs ≈ 25/min</span></div>
+      <div class="big"><b>1,000</b><span>cached products; SQLite is more than enough</span></div>
+    </div>
+    <div class="note" style="margin-top:16px">
+      <strong>Latency is not throughput.</strong> A single request still takes 5–7 s warm. The 120 s gap only delays the <em>next</em> request on the same exit IP; different IPs fetch in parallel.
+    </div>
+  </section>
+
+  <section id="failures">
+    <h2>Failure modes</h2>
+    <p class="sub">Every failure is mapped to a stable API error code.</p>
+    <div class="card">
+      <table>
+        <thead><tr><th>Condition</th><th>Behaviour</th><th>API result</th></tr></thead>
+        <tbody>
+          <tr><td>Amazon block / WAF / CAPTCHA</td><td>Egress enters 30 min cooldown; next egress attempted</td><td><code>503 BLOCKED</code> or <code>ALL_EGRESSES_BLOCKED</code> + <code>Retry-After</code></td></tr>
+          <tr><td>No buy-box offer / unavailable</td><td>Parser returns <code>price: null</code>, availability <code>out_of_stock</code>/<code>unknown</code></td><td><code>200</code> with partial data</td></tr>
+          <tr><td>Title/price structure changed</td><td>Parser raises <code>ParseError</code></td><td><code>502 PARSE_ERROR</code></td></tr>
+          <tr><td>Proxy/VPN connection fails</td><td>Curl exits non-zero or times out; try next egress</td><td><code>502 UPSTREAM_ERROR</code> / <code>504 UPSTREAM_TIMEOUT</code></td></tr>
+          <tr><td>Invalid or non-Amazon.ae URL</td><td>Rejected before any fetch</td><td><code>422 INVALID_URL</code> / <code>UNSUPPORTED_MARKETPLACE</code></td></tr>
+          <tr><td>All egresses cooling</td><td>No request is sent; cooldown timer returned</td><td><code>503 ALL_EGRESSES_BLOCKED</code></td></tr>
+          <tr><td>Daily budget reached</td><td>Egress skipped until UTC midnight</td><td><code>503 EGRESS_BUDGET_EXCEEDED</code></td></tr>
+          <tr><td>Full variant prices requested</td><td>Not implemented in MVP</td><td><code>501 NOT_IMPLEMENTED</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="api">
+    <h2>API surface</h2>
+    <p class="sub">Product API: seven routes; the resolver is the only one that talks to Amazon. Admin UI/API is separate and can trigger one test fetch.</p>
+    <div class="card">
+      <table>
+        <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><span class="pill green">POST</span></td><td><code>/v1/products/resolve</code></td><td>Fetch one product page; 200 or 202 job</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/v1/jobs/{job_id}</code></td><td>Poll async job status/result</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/v1/products/{asin}</code></td><td>Cached product by ASIN</td></tr>
+          <tr><td><span class="pill green">POST</span></td><td><code>/v1/products/import</code></td><td>Queue up to 50 URLs</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/v1/egresses</code></td><td>Egress health, cooldown, counters</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/healthz</code></td><td>Service health and stats</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/</code></td><td>Service info</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="decisions">
+    <h2>Design decisions</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Why one page per request?</h3>
+        <p>Fetching every variant would turn a 5–7 s request into 50–120 s and multiply the block surface. The parent page already contains the variant ASINs, labels and swatches. Unselected variants are fetched only when the user selects them.</p>
+      </div>
+      <div class="card">
+        <h3>Why system curl?</h3>
+        <p>Default Python HTTP clients received Amazon's automated-access page in testing, while system curl's TLS fingerprint was accepted. Curl is also easy to reason about for SOCKS proxies, compression and timeouts.</p>
+      </div>
+      <div class="card">
+        <h3>Why a local egress pool?</h3>
+        <p>Amazon blocks are per IP. VLESS/AnyTLS/Snell configs are terminated by v2rayN, sing-box or mihomo into local SOCKS ports. The service only needs those ports; it does not manage VPN protocols or secrets.</p>
+      </div>
+      <div class="card">
+        <h3>Why SQLite + in-memory jobs?</h3>
+        <p>At 10–100 products/day and 1,000 cached products, Postgres/Redis would add operations without value. The cache is durable; jobs are short-lived and safe to lose on restart for this MVP.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div>Amazon.ae Product Resolver · MVP system design · static page, no external assets.</div>
+    <div class="links">
+      <a href="http://127.0.0.1:3000">Next admin</a>
+      <a href="/api-guide">API guide</a>
+      <a href="/openapi.json">OpenAPI schema</a>
+      <a href="/docs">Swagger</a>
+      <a href="/redoc">ReDoc</a>
+      <a href="/">Service info</a>
+    </div>
+  </footer>
+</div>
+</body>
+</html>

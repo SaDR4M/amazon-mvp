@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class Money(BaseModel):
+    amount: str | None = None
+    currency: str = "AED"
+    list_amount: str | None = None
+
+
+class Rating(BaseModel):
+    value: float | None = None
+    count: int | None = None
+
+
+class SelectedVariant(BaseModel):
+    asin: str
+    title: str | None = None
+    url: str
+    price: Money | None = None
+    availability: str = "unknown"
+    rating: Rating = Field(default_factory=Rating)
+    images: list[str] = Field(default_factory=list)
+    seller: str | None = None
+    fulfilled_by: str | None = None
+    attributes: dict[str, str] = Field(default_factory=dict)
+
+
+class VariantOption(BaseModel):
+    asin: str
+    attributes: dict[str, str] = Field(default_factory=dict)
+    swatch_image_url: str | None = None
+    price: Money | None = None
+    image: str | None = None
+    selected: bool = False
+
+
+class VariantDimensionValue(BaseModel):
+    value: str
+    asin: str | None = None
+    selected: bool = False
+
+
+class VariantDimension(BaseModel):
+    key: str
+    label: str
+    values: list[VariantDimensionValue] = Field(default_factory=list)
+
+
+class ProductResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    requested_asin: str
+    parent_asin: str
+    marketplace: str
+    url: str
+    selected: SelectedVariant
+    variant_dimensions: list[VariantDimension] = Field(default_factory=list)
+    variant_options: list[VariantOption] = Field(default_factory=list)
+    variant_options_complete: bool = True
+    enrichment: str = "none"
+    fetched_at: str
+    cache_hit: bool = False
+    latency_ms: int | None = None
+
+
+class ResolveRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+    wait_ms: int | None = Field(default=None, ge=0, le=55000)
+    refresh: bool = False
+    enrich_variants: bool = False
+
+
+class ImportRequest(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=50)
+    refresh: bool = False
+
+
+class JobView(BaseModel):
+    job_id: str
+    status: str
+    url: str
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    result: ProductResponse | None = None
+    error: dict[str, Any] | None = None
+
+
+class ImportJob(BaseModel):
+    job_id: str
+    status: str
+    url: str
+    asin: str
+
+
+class ImportResponse(BaseModel):
+    jobs: list[ImportJob]
+
+
+class EgressStatus(BaseModel):
+    name: str
+    geo: str
+    enabled: bool
+    available: bool
+    proxy_configured: bool
+    proxy_display: str | None = None
+    exit_key: str | None = None
+    exit_ip: str | None = None
+    exit_retired: bool = False
+    cooldown_remaining_seconds: int = 0
+    requests_today: int = 0
+    daily_budget: int = 0
+    successes: int = 0
+    blocks: int = 0
+    last_latency_ms: int | None = None
+    last_status: int | None = None
+    last_error: str | None = None
+
+
+class EgressListResponse(BaseModel):
+    egresses: list[EgressStatus]
+
+
+class HealthResponse(BaseModel):
+    status: str
+    backend: str
+    cache_entries: int
+    stats: dict[str, Any]
+    egresses: list[EgressStatus]
+
+
+class EgressCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    proxy: str | None = None
+    geo: str = Field(default="unknown", max_length=16)
+    enabled: bool = True
+    min_gap_seconds: float = Field(default=120.0, ge=0)
+    daily_budget: int = Field(default=300, ge=1)
+    test_first: bool = False
+
+
+class EgressUpdate(BaseModel):
+    proxy: str | None = None
+    geo: str | None = Field(default=None, max_length=16)
+    enabled: bool | None = None
+    min_gap_seconds: float | None = Field(default=None, ge=0)
+    daily_budget: int | None = Field(default=None, ge=1)
+
+
+class EgressTestResult(BaseModel):
+    ok: bool
+    blocked: bool = False
+    egress: str
+    url: str
+    http_status: int | None = None
+    latency_ms: int | None = None
+    error: str | None = None
+    retry_after: int | None = None

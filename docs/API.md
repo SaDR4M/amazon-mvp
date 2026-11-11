@@ -1,0 +1,419 @@
+# Amazon.ae Product Resolver API
+
+Version: `0.1.0`
+
+Base URL (local): `http://127.0.0.1:8000`
+
+Interactive documentation:
+
+- Swagger UI: `/docs`
+- ReDoc: `/redoc`
+- OpenAPI schema: `/openapi.json`
+- Offline schema: [`openapi.json`](./openapi.json)
+- System design UI: `/architecture` (source: [`architecture.html`](./architecture.html))
+- Admin UI (Next.js): `http://127.0.0.1:3000`
+
+The service fetches **one Amazon.ae product page per request**. It returns the
+selected variant's data plus the variant option labels/ASINs/swatches found on
+that same page. It does not fetch every child variant.
+
+## Authentication
+
+By default no authentication is required (bind to `127.0.0.1`).
+
+If `API_KEY` is set in `.env`, every `/v1` request must include:
+
+```http
+X-API-Key: <API_KEY>
+```
+
+Missing/invalid key returns `401`.
+
+## Conventions
+
+- Request/response body: JSON (`application/json`).
+- `POST /v1/products/resolve` waits up to `wait_ms`; if the fetch is not done it
+  returns `202` and a `job_id`.
+- Cached responses include `X-Cache: HIT`; fresh fetches include `X-Cache: MISS`
+  and `X-ASIN`.
+- `202` responses include `Location: /v1/jobs/{job_id}`.
+- Blocked/cooldown responses include `Retry-After` (seconds).
+- Validation errors raised by the URL parser use:
+  ```json
+  {"error": {"code": "INVALID_URL", "message": "...", "retry_after": null}}
+  ```
+  FastAPI request-shape validation errors (missing/invalid fields) use the
+  standard `{"detail": [...]}` form.
+
+## Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/products/resolve` | Resolve a product/variant URL |
+| `GET` | `/v1/jobs/{job_id}` | Poll an async fetch job |
+| `GET` | `/v1/products/{asin}` | Read a cached product |
+| `POST` | `/v1/products/import` | Queue up to 50 URLs |
+| `GET` | `/v1/egresses` | Egress health/cooldown/budget |
+| `GET` | `/healthz` | Service health and stats |
+| `GET` | `/` | Service info |
+
+---
+
+## POST `/v1/products/resolve`
+
+Fetches one Amazon.ae product page and returns the selected variant plus
+available variant options.
+
+### Request
+
+```json
+{
+  "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+  "wait_ms": 25000,
+  "refresh": false,
+  "enrich_variants": false
+}
+```
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `url` | string | yes | Full `amazon.ae` product URL. `/dp/ASIN`, `/gp/product/ASIN`, `/gp/aw/d/ASIN`, and `?asin=...` are supported. Short `amzn.to` links are not. |
+| `wait_ms` | integer | no | Wait before returning `202`. Default `25000`, max `55000`. `0` returns a job immediately. |
+| `refresh` | boolean | no | Bypass the 10-minute cache. Default `false`. |
+| `enrich_variants` | boolean | no | Must be `false`; `true` returns `501` in this MVP. |
+
+### Response `200`
+
+```json
+{
+  "requested_asin": "B0CNT61VMZ",
+  "parent_asin": "B0CR5WGJVY",
+  "marketplace": "amazon.ae",
+  "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+  "selected": {
+    "asin": "B0CNT61VMZ",
+    "title": "EPOMAKER x AULA F75 Gasket Mechanical Keyboard with Knob",
+    "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+    "price": {
+      "amount": "197.98",
+      "currency": "AED",
+      "list_amount": "293.99"
+    },
+    "availability": "in_stock",
+    "rating": {"value": 4.5, "count": 4143},
+    "images": [
+      "https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg"
+    ],
+    "seller": "EPOMAKER AE",
+    "fulfilled_by": "Amazon",
+    "attributes": {"Color": "Light Blue", "Size": "LEOBOG Reaper Switch"}
+  },
+  "variant_dimensions": [
+    {
+      "key": "color_name",
+      "label": "Color",
+      "values": [
+        {"value": "Light Blue", "asin": "B0CNT61VMZ", "selected": true},
+        {"value": "Green", "asin": "B0CNT2JSDH", "selected": false}
+      ]
+    },
+    {
+      "key": "size_name",
+      "label": "Size",
+      "values": [
+        {"value": "LEOBOG Reaper Switch", "asin": "B0CNT61VMZ", "selected": true},
+        {"value": "Ice Vein Switch", "asin": "B0CNVMG91X", "selected": false}
+      ]
+    }
+  ],
+  "variant_options": [
+    {
+      "asin": "B0CNT61VMZ",
+      "attributes": {"Color": "Light Blue", "Size": "LEOBOG Reaper Switch"},
+      "swatch_image_url": "https://m.media-amazon.com/images/I/41VXRZXVpUL._SS64_.jpg",
+      "price": {"amount": "197.98", "currency": "AED", "list_amount": "293.99"},
+      "image": "https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg",
+      "selected": true
+    },
+    {
+      "asin": "B0CNT2JSDH",
+      "attributes": {"Color": "Green", "Size": "LEOBOG Reaper Switch"},
+      "swatch_image_url": "https://m.media-amazon.com/images/I/41by44iYH6L._SS64_.jpg",
+      "price": null,
+      "image": null,
+      "selected": false
+    }
+  ],
+  "variant_options_complete": true,
+  "enrichment": "none",
+  "fetched_at": "2026-11-11T10:00:00+00:00",
+  "cache_hit": false,
+  "latency_ms": 5900
+}
+```
+
+Notes:
+
+- `price` can be `null` when Amazon exposes no buy-box offer for that
+  session/location (for example, an out-of-stock or international-shipping view).
+- Only the selected variant has `price`/`image` populated in `variant_options`.
+  Other options have labels, ASIN and swatch image only.
+- `variant_options_complete` is `true` when the page exposed the full
+  dimensions × values ASIN map. If Amazon only exposed per-dimension values, the
+  fallback returns representative options and sets this to `false`.
+- `variant_dimensions` is convenient for building selects/swatches; each value
+  has its representative ASIN (when Amazon provides one).
+
+### Response `202`
+
+The job is still running (cold egress, Amazon challenge, or `wait_ms` expired).
+
+```json
+{
+  "job_id": "4c1f...",
+  "status": "running",
+  "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+  "created_at": "2026-11-11T10:00:00+00:00",
+  "started_at": "2026-11-11T10:00:00+00:00",
+  "finished_at": null,
+  "result": null,
+  "error": null
+}
+```
+
+Poll `GET /v1/jobs/{job_id}` until `status` is `succeeded` or `failed`.
+
+### Example
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
+  -H 'content-type: application/json' \
+  -d '{"url":"https://www.amazon.ae/dp/B0CNT61VMZ"}' | jq
+```
+
+---
+
+## GET `/v1/jobs/{job_id}`
+
+Returns the current job state. Job results are held in memory for one hour.
+
+```json
+{
+  "job_id": "4c1f...",
+  "status": "succeeded",
+  "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+  "created_at": "2026-11-11T10:00:00+00:00",
+  "started_at": "2026-11-11T10:00:00+00:00",
+  "finished_at": "2026-11-11T10:00:06+00:00",
+  "result": {"requested_asin": "B0CNT61VMZ", "...": "..."},
+  "error": null
+}
+```
+
+Statuses: `queued`, `running`, `succeeded`, `failed`.
+
+---
+
+## GET `/v1/products/{asin}`
+
+Returns a cached product by ASIN.
+
+- Query: `marketplace=amazon.ae` (default; only supported value).
+- Returns `404` if the ASIN is not in the cache.
+- Cached entries expire after 10 minutes.
+
+```bash
+curl -s http://127.0.0.1:8000/v1/products/B0CNT61VMZ | jq
+```
+
+---
+
+## POST `/v1/products/import`
+
+Queues up to 50 URLs. Returns `202` immediately.
+
+```json
+{
+  "urls": [
+    "https://www.amazon.ae/dp/B0CNT61VMZ",
+    "https://www.amazon.ae/dp/B0CNT2JSDH"
+  ],
+  "refresh": false
+}
+```
+
+Response:
+
+```json
+{
+  "jobs": [
+    {
+      "job_id": "4c1f...",
+      "status": "queued",
+      "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
+      "asin": "B0CNT61VMZ"
+    }
+  ]
+}
+```
+
+---
+
+## GET `/v1/egresses`
+
+Shows configured egresses, cooldown state, daily budget and counters. Proxy URLs
+are never returned; only `proxy_configured`.
+
+```json
+{
+  "egresses": [
+    {
+      "name": "uae-1",
+      "geo": "AE",
+      "enabled": true,
+      "available": true,
+      "proxy_configured": true,
+      "cooldown_remaining_seconds": 0,
+      "requests_today": 12,
+      "daily_budget": 300,
+      "successes": 11,
+      "blocks": 1,
+      "last_latency_ms": 5700,
+      "last_status": 200,
+      "last_error": null
+    }
+  ]
+}
+```
+
+Use this to see which VPN ports are healthy and which are cooling down.
+
+---
+
+## GET `/healthz`
+
+```json
+{
+  "status": "ok",
+  "backend": "curl",
+  "cache_entries": 24,
+  "stats": {
+    "uptime_seconds": 600,
+    "requests_total": 30,
+    "cache_hits": 6,
+    "cache_misses": 24,
+    "fetch_success": 22,
+    "fetch_blocked": 2,
+    "fetch_errors": 0,
+    "jobs_created": 24,
+    "jobs_succeeded": 22,
+    "jobs_failed": 2,
+    "avg_latency_ms": 6100,
+    "p95_latency_ms": 7800
+  },
+  "egresses": [{"name": "uae-1", "...": "..."}]
+}
+```
+
+## Error codes
+
+| HTTP | `code` | Meaning |
+|---|---|---|
+| 401 | — | Missing/invalid `X-API-Key` |
+| 404 | `PRODUCT_NOT_FOUND` | Amazon returned 404, or ASIN not cached |
+| 422 | `INVALID_URL` | URL has no ASIN, is empty/too long, or is a short link |
+| 422 | `UNSUPPORTED_MARKETPLACE` | Host is not `amazon.ae` |
+| 501 | `NOT_IMPLEMENTED` | `enrich_variants=true` |
+| 502 | `PARSE_ERROR` | Page fetched but expected product fields were missing |
+| 502 | `UPSTREAM_ERROR` | curl/Amazon upstream failure |
+| 503 | `BLOCKED` | A single egress was blocked |
+| 503 | `ALL_EGRESSES_BLOCKED` | All egresses are cooling/over budget; see `Retry-After` |
+| 503 | `EGRESS_BUDGET_EXCEEDED` | Per-egress daily request budget reached |
+| 504 | `UPSTREAM_TIMEOUT` | curl timed out |
+
+Example:
+
+```json
+{
+  "error": {
+    "code": "ALL_EGRESSES_BLOCKED",
+    "message": "Amazon blocked egress uae-1; cooling down",
+    "retry_after": 1800
+  }
+}
+```
+
+---
+
+## Admin UI/API (Phase 1)
+
+The UI is served at `/admin`. It manages local egress ports and shows persisted
+daily usage. Admin API calls require `X-Admin-Token` when `ADMIN_TOKEN` is set;
+otherwise they are allowed only from loopback.
+
+```text
+GET    /admin
+GET    /admin/api/overview
+GET    /admin/api/egresses
+POST   /admin/api/egresses
+PATCH  /admin/api/egresses/{name}
+DELETE /admin/api/egresses/{name}
+POST   /admin/api/egresses/{name}/test
+GET    /admin/api/usage?days=7
+GET    /admin/api/block-probes?limit=20
+GET    /admin/api/exits
+POST   /admin/api/exits/{key}/reset
+POST   /admin/api/discover
+```
+
+`GET /admin/api/exits` returns the real exit-IP view: geo, ports grouped under
+the IP, requests vs per-IP cap, successes/blocks, consecutive blocks, cooldown,
+retirement and last block kind. `POST /admin/api/exits/{key}/reset` clears that
+exit's cookies, cooldown and retirement. `POST /admin/api/discover` refreshes the
+exit IP behind every configured proxy.
+
+`GET /admin/api/block-probes` returns read-only results from
+`scripts/block_probe.py`: successes before block, attempts before block, first
+block time, release time, block duration, and per-attempt classifications.
+Methodology: [`BLOCK_TEST.md`](./BLOCK_TEST.md).
+
+Add an egress:
+
+```bash
+curl -X POST http://127.0.0.1:8000/admin/api/egresses \
+  -H 'X-Admin-Token: <token>' \
+  -H 'content-type: application/json' \
+  -d '{
+    "name":"uae-1",
+    "proxy":"socks5h://127.0.0.1:10001",
+    "geo":"AE",
+    "enabled":true,
+    "min_gap_seconds":120,
+    "daily_budget":300,
+    "test_first":false
+  }'
+```
+
+Only loopback/private proxy hosts are accepted by default
+(`ALLOW_REMOTE_PROXY=false`). Config writes are atomic, mode `0600`, with a
+`.bak` copy. The fetcher hot-reloads without restarting the service.
+
+---
+
+## Behaviour and limits
+
+- **One page per request.** Variant options are parsed from the page's twister
+  data. Unselected variant prices/images require child fetches and are not part
+  of this MVP.
+- **Price/availability depend on egress location.** A non-UAE egress can show
+  "Currently unavailable" or international-shipping pricing. Use a UAE egress
+  for UAE-local prices.
+- **Latency target:** 5–6 seconds on a healthy egress. A live test fetched a
+  full page in ~5.7 s; parsing adds ~0.15 s. Cold/blocked cases return `202` or
+  `503`.
+- **Blocking:** Amazon's automated-access page is detected; the egress is put
+  into cooldown (30 min default). The next egress is tried. Keep 3–5 healthy
+  egresses and a 10–15 s per-egress gap.
+- **Cache:** 10 minutes per ASIN. `refresh=true` bypasses it.
+- **Jobs:** in-memory, one hour retention. Cache: SQLite. For production, move
+  jobs to Postgres and run multiple workers.

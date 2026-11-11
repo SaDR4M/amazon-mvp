@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_name: str = "amazon-ae-mvp"
+    host: str = "127.0.0.1"
+    port: int = 8000
+    log_level: str = "INFO"
+
+    database_path: Path = Path("data/cache.sqlite3")
+    usage_database_path: Path = Path("data/usage.sqlite3")
+    block_probe_db_path: Path = Path("data/block_probe.sqlite3")
+    cache_ttl_seconds: int = 600
+    save_raw_html: bool = False
+    raw_html_dir: Path = Path("data/raw")
+
+    fetch_backend: str = "curl"  # curl | mock
+    egress_config_path: Path = Path("config/egresses.yaml")
+    allow_remote_proxy: bool = False
+    request_timeout_seconds: float = 45.0
+    min_request_gap_seconds: float = 120.0
+    gap_jitter: float = 0.3
+    daily_budget_per_egress: int = 300
+    daily_budget_per_ip: int = 150
+    block_retire_after: int = 4
+    allow_unverified_exits: bool = False
+    warmup_enabled: bool = False
+    referer: str = "https://www.amazon.ae/"
+    exit_discovery_url: str = "https://ifconfig.me/ip"
+    egress_cooldown_seconds: int = 1800
+    max_fetch_attempts: int = 3
+    prefer_geo: str = "AE"
+    curl_binary: str = "curl"
+
+    wait_ms_default: int = 25000
+    wait_ms_max: int = 55000
+    api_key: str | None = None
+
+    admin_token: str | None = None
+    admin_test_url: str = "https://www.amazon.ae/dp/B0CNT61VMZ"
+
+    user_agent: str = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+    )
+    accept_language: str = "en-AE,en;q=0.9,ar;q=0.8"
+
+    job_retention_seconds: int = 3600
