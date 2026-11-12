@@ -21,6 +21,7 @@ def _settings(tmp_path: Path) -> Settings:
         _env_file=None,
         database_url=TEST_DATABASE_URL,
         db_auto_create=True,
+        job_backend="inline",
         redis_url=TEST_REDIS_URL,
         redis_key_prefix="amz:test",
         idempotency_ttl_seconds=60,

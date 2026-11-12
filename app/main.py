@@ -38,7 +38,9 @@ from app.services.auth_store import AuthStore
 from app.services.cache import ProductCache
 from app.services.block_probe import BlockProbeStore
 from app.services.idempotency import IdempotencyStore
-from app.services.jobs import JobManager
+from app.services.job_dispatch import CeleryDispatcher, InlineDispatcher
+from app.services.job_executor import JobExecutor
+from app.services.job_store import JobSpec, JobStore, job_owned_by
 from app.services.product import ProductService
 from app.services.quota import QuotaService
 from app.services.redis_cache import RedisCache
@@ -122,7 +124,12 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         if initialize is not None:
             await initialize()
         service = ProductService(active_fetcher, cache, stats, settings)
-        jobs = JobManager(service, stats, settings, quota)
+        job_store = JobStore(db)
+        job_executor = JobExecutor(service, job_store, quota, settings)
+        if settings.job_backend == "inline":
+            jobs = InlineDispatcher(job_executor, job_store)
+        else:
+            jobs = CeleryDispatcher(job_store, settings)
         app.state.settings = settings
         app.state.db = db
         app.state.cache = cache
@@ -138,6 +145,8 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.fetcher = active_fetcher
         app.state.service = service
         app.state.jobs = jobs
+        app.state.job_store = job_store
+        app.state.job_executor = job_executor
         discover = getattr(active_fetcher, "discover_exit_ips", None)
         if discover is not None:
             try:
@@ -211,6 +220,46 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 }
             },
             headers=headers,
+        )
+
+    async def _wait_for_job(request: Request, job_id: str, wait_ms: int) -> dict[str, Any] | None:
+        deadline = time.monotonic() + max(0, wait_ms) / 1000
+        job = await request.app.state.job_store.get(job_id)
+        while job is not None and job["status"] not in {"succeeded", "failed", "dead", "cancelled"}:
+            if wait_ms <= 0 or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            job = await request.app.state.job_store.get(job_id)
+        return job
+
+    def _job_payload(job: dict[str, Any]) -> dict[str, Any]:
+        fields = (
+            "job_id",
+            "status",
+            "url",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "result",
+            "error",
+            "attempts",
+            "max_attempts",
+            "next_attempt_at",
+        )
+        return {field: job.get(field) for field in fields}
+
+    def _job_error(job: dict[str, Any]) -> HTTPException:
+        if job["status"] == "cancelled":
+            return HTTPException(status_code=409, detail="Job was cancelled")
+        error = job.get("error") or {}
+        return HTTPException(
+            status_code=int(error.get("status_code") or 500),
+            detail=error.get("message") or "Job failed",
+            headers=(
+                {"Retry-After": str(error["retry_after"])}
+                if error.get("retry_after")
+                else None
+            ),
         )
 
     def _idem_scope(client: dict, endpoint: str) -> str:
@@ -527,15 +576,25 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 if not reserved:
                     error = await _quota_exceeded(request)
                     raise error
+            job_store = request.app.state.job_store
+            spec = JobSpec(
+                job_id=job_id,
+                url=str(payload.url),
+                marketplace=parsed.marketplace,
+                asin=parsed.asin,
+                refresh=payload.refresh,
+                owner_user_id=client.get("user_id"),
+                owner_client_id=(
+                    client.get("client_id")
+                    if client.get("auth_type") != "anonymous"
+                    else None
+                ),
+                quota_reserved=reserved,
+                max_attempts=request.app.state.settings.job_max_attempts,
+            )
             try:
-                job = request.app.state.jobs.submit(
-                    str(payload.url),
-                    refresh=payload.refresh,
-                    job_id=job_id,
-                    owner_user_id=client.get("user_id"),
-                    owner_client_id=client.get("client_id"),
-                    quota_reserved=reserved,
-                )
+                await job_store.create_jobs([spec])
+                await request.app.state.jobs.enqueue([job_id])
             except Exception:
                 if reserved:
                     await request.app.state.quota.release(job_id)
@@ -546,26 +605,23 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 wait_ms = request.app.state.settings.wait_ms_default
             wait_ms = min(wait_ms, request.app.state.settings.wait_ms_max)
 
-            if wait_ms > 0:
-                try:
-                    await asyncio.wait_for(job.done.wait(), timeout=wait_ms / 1000)
-                except asyncio.TimeoutError:
-                    pass
-
-            if job.status == "succeeded" and job.result is not None:
+            job = await _wait_for_job(request, job_id, wait_ms)
+            if job is None:
+                raise HTTPException(status_code=500, detail="Job disappeared")
+            if job["status"] == "succeeded":
+                result = job.get("result") or {}
                 return (
                     200,
-                    _product_json(job.result),
-                    {"X-Cache": "MISS", "X-ASIN": job.result.requested_asin},
+                    result,
+                    {
+                        "X-Cache": "MISS",
+                        "X-ASIN": result.get("requested_asin") or parsed.asin,
+                    },
                 )
-            if job.status == "failed":
-                if isinstance(job.exception, AppError):
-                    raise job.exception
-                raise HTTPException(
-                    status_code=500, detail=job.error or "Unknown job failure"
-                )
+            if job["status"] in {"failed", "dead", "cancelled"}:
+                raise _job_error(job)
 
-            return 202, job.view(), {"Location": f"/v1/jobs/{job.id}"}
+            return 202, _job_payload(job), {"Location": f"/v1/jobs/{job_id}"}
 
         try:
             status_code, body, headers = await run()
@@ -577,6 +633,24 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         )
         return JSONResponse(status_code=status_code, content=body, headers=headers)
 
+    @router.get("/jobs", tags=["jobs"], summary="List the current user's jobs")
+    async def list_my_jobs(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ):
+        client = request.state.api_client
+        result = await request.app.state.job_store.list_jobs(
+            owner_user_id=client.get("user_id"),
+            owner_client_id=client.get("client_id") if not client.get("user_id") else None,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "jobs": [_job_payload(job) for job in result["jobs"]],
+            "total": result["total"],
+        }
+
     @router.get(
         "/jobs/{job_id}",
         tags=["jobs"],
@@ -585,10 +659,10 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         responses={404: {"description": "Job not found or purged."}},
     )
     async def get_job(job_id: str, request: Request):
-        job = request.app.state.jobs.get(job_id)
-        if job is None or not request.app.state.jobs.owned_by(job, request.state.api_client):
+        job = await request.app.state.job_store.get(job_id)
+        if job is None or not job_owned_by(job, request.state.api_client):
             raise HTTPException(status_code=404, detail="Job not found")
-        return job.view()
+        return _job_payload(job)
 
     @router.get(
         "/products/{asin}",
@@ -655,19 +729,27 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 if not reserved:
                     error = await _quota_exceeded(request)
                     raise error
-            jobs = []
+            specs = [
+                JobSpec(
+                    job_id=job_id,
+                    url=str(parsed.original_url),
+                    marketplace=parsed.marketplace,
+                    asin=parsed.asin,
+                    refresh=payload.refresh,
+                    owner_user_id=client.get("user_id"),
+                    owner_client_id=(
+                        client.get("client_id")
+                        if client.get("auth_type") != "anonymous"
+                        else None
+                    ),
+                    quota_reserved=reserved,
+                    max_attempts=request.app.state.settings.job_max_attempts,
+                )
+                for job_id, parsed in zip(job_ids, parsed_urls)
+            ]
             try:
-                for job_id, parsed in zip(job_ids, parsed_urls):
-                    jobs.append(
-                        request.app.state.jobs.submit(
-                            str(parsed.original_url),
-                            refresh=payload.refresh,
-                            job_id=job_id,
-                            owner_user_id=client.get("user_id"),
-                            owner_client_id=client.get("client_id"),
-                            quota_reserved=reserved,
-                        )
-                    )
+                await request.app.state.job_store.create_jobs(specs)
+                await request.app.state.jobs.enqueue(job_ids)
             except Exception:
                 if reserved:
                     for job_id in job_ids:
@@ -676,12 +758,12 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             return {
                 "jobs": [
                     {
-                        "job_id": job.id,
-                        "status": job.status,
-                        "url": job.url,
-                        "asin": parsed.asin,
+                        "job_id": spec.job_id,
+                        "status": "queued",
+                        "url": spec.url,
+                        "asin": spec.asin,
                     }
-                    for job, parsed in zip(jobs, parsed_urls)
+                    for spec in specs
                 ]
             }
 

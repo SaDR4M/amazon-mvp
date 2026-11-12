@@ -278,7 +278,7 @@ curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
 
 ## GET `/v1/jobs/{job_id}`
 
-Returns the current job state. Job results are held in memory for one hour.
+Returns the current job state. Job results and attempts are persisted in PostgreSQL; polling reads the database.
 
 ```json
 {
@@ -485,7 +485,17 @@ GET    /admin/api/tokens?active_only=true
 POST   /admin/api/tokens/{jti}/revoke
 GET    /admin/api/analytics/usage?bucket=hour|day|month
 GET    /admin/api/analytics/summary
+GET    /admin/api/jobs
+GET    /admin/api/jobs/stats
+GET    /admin/api/jobs/{job_id}
+POST   /admin/api/jobs/{job_id}/retry
+POST   /admin/api/jobs/{job_id}/cancel
+POST   /admin/api/jobs/sweep
 ```
+
+Product jobs are persisted in PostgreSQL and executed by Celery workers using
+Redis as the broker. Transient failures retry with backoff; exhausted jobs end
+as `dead`. `job_attempts` stores each worker attempt and error.
 
 Admin user endpoints return token metadata only, never raw JWTs. Access-token
 revocation adds the `jti` to the blacklist until expiry; refresh revocation uses
@@ -548,5 +558,5 @@ Only loopback/private proxy hosts are accepted by default
   into cooldown (30 min default). The next egress is tried. Keep 3–5 healthy
   egresses and a 10–15 s per-egress gap.
 - **Cache:** 10 minutes per ASIN. `refresh=true` bypasses it.
-- **Jobs:** in-memory, one hour retention. Cache and usage: PostgreSQL. For
-  production, move jobs to Celery + RabbitMQ and run multiple workers.
+- **Jobs:** persistent Celery jobs with Redis broker, PostgreSQL state, retries,
+  leases, and dead-letter status. Cache and usage: PostgreSQL + Redis.

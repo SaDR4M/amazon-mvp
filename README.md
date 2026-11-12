@@ -33,7 +33,14 @@ cp -n config/egresses.example.yaml config/egresses.yaml
 # Run the API
 ./run.sh
 # or: .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# In separate terminals: the background worker and scheduler
+./scripts/run_worker.sh
+./scripts/run_scheduler.sh
 ```
+
+The Celery worker must run on the host (not in a normal Docker network) because
+it uses the local sing-box proxy ports on `127.0.0.1`.
 
 The API uses PostgreSQL through async SQLAlchemy + `psycopg`. Set
 `DATABASE_URL` in `.env` (the example points at port 5432). The local
@@ -57,7 +64,7 @@ the API continues to work from PostgreSQL and idempotency is disabled.
 REDIS_URL=redis://127.0.0.1:6379/0
 REDIS_ENABLED=true
 REDIS_KEY_PREFIX=amz:dev
-IDEMPOTENCY_TTL_SECONDS=3600
+IDEMPOTENCY_TTL_SECONDS=86400
 ```
 
 Keys are versioned and namespaced:
@@ -82,6 +89,31 @@ maxmemory-policy allkeys-lru
 
 The product cache is always reconstructible from PostgreSQL; only idempotency
 keys rely on Redis persistence.
+
+### Persistent jobs (Celery + Redis)
+
+Product fetches run through a durable job pipeline:
+
+- `POST /v1/products/resolve` and `/v1/products/import` create rows in `jobs`.
+- Celery publishes the job ID to Redis DB 1.
+- Workers claim jobs with a lease, execute the fetch, and persist results and
+  every attempt in `job_attempts`.
+- Transient failures retry with backoff; permanent failures stop immediately.
+- Exhausted retries become `dead` (application-level dead-letter state).
+- `sweep_jobs` re-enqueues stale/running jobs and releases expired quota
+  reservations. Run `scripts/run_scheduler.sh` for the Beat schedule.
+- Job polling and admin inspection read PostgreSQL, not Celery result state.
+
+```bash
+JOB_BACKEND=celery
+CELERY_BROKER_URL=redis://127.0.0.1:6379/1
+CELERY_TASK_MAX_RETRIES=2
+JOB_MAX_ATTEMPTS=3
+JOB_LEASE_SECONDS=300
+```
+
+Set `JOB_BACKEND=inline` for tests or single-process development; it uses the
+same persistent job tables and executor without Celery.
 
 The example proxy config points at v2rayN's local SOCKS port:
 
@@ -537,9 +569,9 @@ global `API_KEY` env var is also still accepted.
   Cache hits bypass this limit.
 - **Unverified exits:** if exit-IP discovery fails, that proxy is skipped by
   default (`ALLOW_UNVERIFIED_EXITS=false`) so dead ports do not add latency.
-- **Not implemented:** short links (`amzn.to`), other marketplaces, background
-  variant enrichment, distributed job persistence. Jobs are still in-memory;
-  they move to Celery + RabbitMQ in Phase 2C. Products and usage are stored in
+- **Not implemented:** short links (`amzn.to`), other marketplaces, and
+  background variant enrichment. Product jobs are persistent Celery jobs with
+  retry/dead-letter handling; products, usage, and job attempts live in
   PostgreSQL.
 
 ## Tests
@@ -586,6 +618,12 @@ app/
   services/quota.py     daily fetch quota + reservation lifecycle
   services/redis_cache.py Redis product cache wrapper
   services/idempotency.py Redis request idempotency
+  services/job_store.py persistent job + attempt repository
+  services/job_executor.py retry/quota-aware job execution
+  services/job_dispatch.py Celery/inline dispatchers
+  celery_app.py         Celery configuration and Beat schedule
+  tasks.py              resolve_product and sweep_jobs tasks
+  worker.py             per-process async worker runtime
   services/            cache, jobs, product service, stats, usage, block-probe reader
   services/cache.py    PostgreSQL + Redis product cache
   services/usage.py    egress counters + persisted exit state
@@ -595,6 +633,8 @@ config/singbox/       generated sing-box config (gitignored, 0600)
 scripts/check_egress.py
 scripts/block_probe.py
 scripts/dev_postgres.sh
+scripts/run_worker.sh
+scripts/run_scheduler.sh
 scripts/import_singbox.py
 tests/fixtures/        real product page + block page
 ```

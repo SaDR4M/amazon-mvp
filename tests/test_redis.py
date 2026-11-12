@@ -94,6 +94,7 @@ def test_redis_unavailable_falls_back_to_postgres(tmp_path: Path) -> None:
         _env_file=None,
         database_url=TEST_DATABASE_URL,
         db_auto_create=True,
+        job_backend="inline",
         redis_url="redis://127.0.0.1:6399/0",
         redis_key_prefix="amz:test",
         redis_socket_timeout=0.05,

@@ -21,6 +21,7 @@ dependencies = [
   "psycopg[binary]>=3.2",
   "alembic>=1.14",
   "redis[hiredis]>=5.0",
+  "celery[redis]>=5.4",
 ]
 
 [project.optional-dependencies]

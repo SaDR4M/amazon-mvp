@@ -245,6 +245,6 @@ curl -s 'http://127.0.0.1:8000/v1/usage?days=7' -H "Authorization: Bearer $ACCES
 
 - Only `amazon.ae` URLs are supported.
 - Responses are cached for 10 minutes; repeated requests can be much faster.
-- Job results are held in memory for one hour.
+- Job results and attempts are persisted in PostgreSQL; polling reads the database.
 - Keep refresh tokens and legacy API keys private; revoke immediately if leaked.
 - Usage, active tokens, and charts are visible to admins in the Next.js console.

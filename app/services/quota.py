@@ -106,7 +106,11 @@ class QuotaService:
         async with self.db.session() as session:
             reservation = await session.scalar(
                 select(QuotaReservation)
-                .where(QuotaReservation.job_id == job_id)
+                .where(
+                    QuotaReservation.job_id == job_id,
+                    QuotaReservation.status.in_(("reserved", "consumed")),
+                )
+                .order_by(QuotaReservation.created_at.desc())
                 .with_for_update()
             )
             if reservation is None:
@@ -135,7 +139,11 @@ class QuotaService:
         async with self.db.session() as session:
             reservation = await session.scalar(
                 select(QuotaReservation)
-                .where(QuotaReservation.job_id == job_id)
+                .where(
+                    QuotaReservation.job_id == job_id,
+                    QuotaReservation.status == "reserved",
+                )
+                .order_by(QuotaReservation.created_at.desc())
                 .with_for_update()
             )
             if reservation is None:

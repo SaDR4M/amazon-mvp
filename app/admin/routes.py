@@ -434,3 +434,109 @@ async def analytics_summary(request: Request):
         "usage_today": await api.admin_summary(1),
         "usage_7d": await api.admin_summary(7),
     }
+
+
+# ---------- persistent jobs ----------
+
+
+def _job_store(request: Request):
+    return request.app.state.job_store
+
+
+def _quota(request: Request):
+    return request.app.state.quota
+
+
+@router.get("/api/jobs/stats", dependencies=[Depends(require_admin)])
+async def job_stats(request: Request):
+    return {"stats": await _job_store(request).stats()}
+
+
+@router.get("/api/jobs", dependencies=[Depends(require_admin)])
+async def list_jobs(
+    request: Request,
+    status: str | None = Query(default=None),
+    owner_user_id: str | None = Query(default=None),
+    owner_client_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    return await _job_store(request).list_jobs(
+        status=status,
+        owner_user_id=owner_user_id,
+        owner_client_id=owner_client_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/api/jobs/sweep", dependencies=[Depends(require_admin)])
+async def sweep_jobs(request: Request):
+    return await request.app.state.jobs.sweep()
+
+
+@router.get("/api/jobs/{job_id}", dependencies=[Depends(require_admin)])
+async def job_detail(job_id: str, request: Request):
+    job = await _job_store(request).get_with_attempts(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+@router.post("/api/jobs/{job_id}/retry", dependencies=[Depends(require_admin)])
+async def retry_job(job_id: str, request: Request):
+    store = _job_store(request)
+    job = await store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job["status"] in {"running", "succeeded"}:
+        raise HTTPException(status_code=409, detail=f"Job is {job['status']}")
+
+    subject_type: str | None = None
+    subject_id: str | None = None
+    daily_quota = 0
+    if job.get("owner_user_id"):
+        user = await _auth_store(request).get_user(job["owner_user_id"])
+        if user is not None:
+            subject_type = "user"
+            subject_id = user["id"]
+            daily_quota = int(user["daily_quota"])
+    elif job.get("owner_client_id"):
+        client = await _api_store(request).get_client(job["owner_client_id"])
+        if client is not None:
+            subject_type = "client"
+            subject_id = client["id"]
+            daily_quota = int(client["daily_quota"])
+
+    reserved = False
+    if subject_type and subject_id:
+        reserved = await _quota(request).reserve(
+            subject_type, subject_id, job_id, daily_quota
+        )
+        if not reserved:
+            raise HTTPException(
+                status_code=429,
+                detail="Daily product fetch quota exceeded",
+                headers={"Retry-After": "3600"},
+            )
+
+    if not await store.requeue(job_id, reset_attempts=True):
+        if reserved:
+            await _quota(request).release(job_id)
+        raise HTTPException(status_code=409, detail="Job cannot be retried")
+    await store.set_quota_reserved(job_id, reserved)
+    await request.app.state.jobs.enqueue([job_id])
+    return await store.get(job_id)
+
+
+@router.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_admin)])
+async def cancel_job(job_id: str, request: Request):
+    store = _job_store(request)
+    job = await store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not await store.cancel(job_id):
+        raise HTTPException(status_code=409, detail=f"Job is {job['status']}")
+    if job.get("quota_reserved"):
+        await _quota(request).release(job_id)
+    return await store.get(job_id)

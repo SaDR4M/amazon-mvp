@@ -183,13 +183,14 @@ class QuotaReservation(Base):
             "status",
         ),
         Index("ix_quota_reservations_expires", "expires_at"),
+        Index("ix_quota_reservations_job", "job_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     subject_type: Mapped[str] = mapped_column(String(16), nullable=False)
     subject_id: Mapped[str] = mapped_column(String(64), nullable=False)
     day: Mapped[date] = mapped_column(Date, nullable=False)
-    job_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False)
     units: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="reserved", server_default="reserved"
@@ -199,6 +200,82 @@ class QuotaReservation(Base):
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class JobRecord(Base):
+    __tablename__ = "jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'retrying', 'succeeded', 'failed', 'dead', 'cancelled')",
+            name="status_values",
+        ),
+        Index("ix_jobs_status_created", "status", "created_at"),
+        Index("ix_jobs_owner_user_created", "owner_user_id", "created_at"),
+        Index("ix_jobs_owner_client_created", "owner_client_id", "created_at"),
+        Index("ix_jobs_locked_until", "locked_until"),
+        Index("ix_jobs_marketplace_asin_status", "marketplace", "asin", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    marketplace: Mapped[str] = mapped_column(String(32), nullable=False)
+    asin: Mapped[str] = mapped_column(String(16), nullable=False)
+    refresh: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="queued", server_default="queued"
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3, server_default="3")
+    owner_user_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    owner_client_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("api_clients.id", ondelete="SET NULL")
+    )
+    quota_reserved: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    celery_task_id: Mapped[str | None] = mapped_column(String(64))
+    enqueued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_by: Mapped[str | None] = mapped_column(String(128))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    attempts_history: Mapped[list[JobAttempt]] = relationship(
+        back_populates="job", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+
+class JobAttempt(Base):
+    __tablename__ = "job_attempts"
+    __table_args__ = (
+        UniqueConstraint("job_id", "attempt", name="job_attempt"),
+        Index("ix_job_attempts_job", "job_id", "attempt"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+    job: Mapped[JobRecord] = relationship(back_populates="attempts_history")
 
 
 class ExitStateRow(Base):

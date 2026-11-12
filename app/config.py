@@ -29,8 +29,18 @@ class Settings(BaseSettings):
     redis_enabled: bool = True
     redis_key_prefix: str = "amz:dev"
     redis_socket_timeout: float = 1.0
-    idempotency_ttl_seconds: int = 3600
+    idempotency_ttl_seconds: int = 86400
     cache_ttl_seconds: int = 600
+
+    job_backend: str = "celery"  # celery | inline
+    celery_broker_url: str = "redis://127.0.0.1:6379/1"
+    celery_visibility_timeout: int = 3600
+    celery_task_max_retries: int = 2  # total attempts = 1 + retries
+    job_max_attempts: int = 3
+    job_lease_seconds: int = 300
+    job_sweep_interval_seconds: int = 60
+    job_task_soft_time_limit: int = 180
+    job_task_time_limit: int = 240
     save_raw_html: bool = False
     raw_html_dir: Path = Path("data/raw")
 

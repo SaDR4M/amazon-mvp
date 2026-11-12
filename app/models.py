@@ -116,6 +116,9 @@ class JobView(BaseModel):
     finished_at: str | None = None
     result: ProductResponse | None = None
     error: dict[str, Any] | None = None
+    attempts: int = 0
+    max_attempts: int = 3
+    next_attempt_at: str | None = None
 
 
 class ImportJob(BaseModel):
