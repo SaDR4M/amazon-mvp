@@ -176,6 +176,17 @@ It prints the matching `egresses.yaml` snippet. Run one instance per VLESS
 config on a different port. For AnyTLS/Snell, use your existing sing-box or
 mihomo client and add its local port instead.
 
+The imported Sadra profile is generated at `config/singbox/sadra.json` with
+ports 10001–10060. It must be running for those egresses to exist:
+
+```bash
+./scripts/run_singbox.sh
+# or: ~/.local/share/v2rayN/bin/sing_box/sing-box run -c config/singbox/sadra.json
+```
+
+If only `socks5h://127.0.0.1:10808` is listening, the other egress entries will
+be unavailable and discovery will report them as unreachable.
+
 The service uses system `curl` as its HTTP transport. During testing, `curl`'s
 TLS fingerprint was accepted by amazon.ae where default Python HTTP clients
 received Amazon's "automated access" page. If `curl` is also blocked on a
@@ -662,6 +673,7 @@ scripts/block_probe.py
 scripts/dev_postgres.sh
 scripts/run_worker.sh
 scripts/run_scheduler.sh
+scripts/run_singbox.sh
 scripts/import_singbox.py
 tests/fixtures/        real product page + block page
 ```
