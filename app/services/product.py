@@ -29,8 +29,8 @@ class ProductService:
         self.settings = settings
         self._inflight: dict[str, asyncio.Task[ProductResponse]] = {}
 
-    def get_cached(self, parsed: ParsedUrl) -> ProductResponse | None:
-        data = self.cache.get(
+    async def get_cached(self, parsed: ParsedUrl) -> ProductResponse | None:
+        data = await self.cache.get(
             parsed.asin, parsed.marketplace, self.settings.cache_ttl_seconds
         )
         if data is None:
@@ -46,7 +46,7 @@ class ProductService:
         self.stats.requests_total += 1
 
         if not refresh:
-            cached = self.get_cached(parsed)
+            cached = await self.get_cached(parsed)
             if cached is not None:
                 self.stats.cache_hits += 1
                 return cached
@@ -83,7 +83,7 @@ class ProductService:
         latency_ms = int((time.perf_counter() - started) * 1000)
         product = product.model_copy(update={"latency_ms": latency_ms, "cache_hit": False})
         self.stats.observe_latency(latency_ms)
-        self.cache.put(parsed.asin, parsed.marketplace, product.model_dump())
+        await self.cache.put(parsed.asin, parsed.marketplace, product.model_dump())
 
         if self.settings.save_raw_html:
             await asyncio.to_thread(self._save_raw, parsed.asin, fetch_result.html)

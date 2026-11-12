@@ -1,122 +1,88 @@
 from __future__ import annotations
 
-import sqlite3
-import threading
-import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-def _today() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+from app.db.converters import utcnow
+from app.db.engine import Database
+from app.db.models import EgressUsage, ExitStateRow
+
+
+def _today() -> Any:
+    return utcnow().date()
 
 
 class UsageStore:
-    """Daily egress usage counters persisted in SQLite."""
+    """Daily egress usage counters and persisted exit state in PostgreSQL."""
 
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._connection = sqlite3.connect(self.path, check_same_thread=False)
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS exit_state (
-                key TEXT PRIMARY KEY,
-                cooldown_until REAL NOT NULL DEFAULT 0,
-                retired INTEGER NOT NULL DEFAULT 0,
-                consecutive_blocks INTEGER NOT NULL DEFAULT 0,
-                last_kind TEXT,
-                last_error TEXT,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
-        self._connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS egress_usage (
-                day TEXT NOT NULL,
-                egress TEXT NOT NULL,
-                requests INTEGER NOT NULL DEFAULT 0,
-                successes INTEGER NOT NULL DEFAULT 0,
-                blocks INTEGER NOT NULL DEFAULT 0,
-                errors INTEGER NOT NULL DEFAULT 0,
-                last_latency_ms INTEGER,
-                PRIMARY KEY (day, egress)
-            )
-            """
-        )
-        self._connection.commit()
+    def __init__(self, db: Database) -> None:
+        self.db = db
 
-    def record(self, egress: str, outcome: str, latency_ms: int | None = None) -> None:
+    async def record(self, egress: str, outcome: str, latency_ms: int | None = None) -> None:
         success = 1 if outcome == "success" else 0
         block = 1 if outcome == "blocked" else 0
         error = 1 if outcome in {"error", "timeout"} else 0
         day = _today()
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO egress_usage
-                    (day, egress, requests, successes, blocks, errors, last_latency_ms)
-                VALUES (?, ?, 1, ?, ?, ?, ?)
-                ON CONFLICT(day, egress) DO UPDATE SET
-                    requests = requests + 1,
-                    successes = successes + excluded.successes,
-                    blocks = blocks + excluded.blocks,
-                    errors = errors + excluded.errors,
-                    last_latency_ms = COALESCE(excluded.last_latency_ms, last_latency_ms)
-                """,
-                (day, egress, success, block, error, latency_ms),
+        async with self.db.session() as session:
+            statement = pg_insert(EgressUsage).values(
+                day=day,
+                egress=egress,
+                requests=1,
+                successes=success,
+                blocks=block,
+                errors=error,
+                last_latency_ms=latency_ms,
             )
-            self._connection.commit()
+            statement = statement.on_conflict_do_update(
+                index_elements=[EgressUsage.day, EgressUsage.egress],
+                set_={
+                    "requests": EgressUsage.requests + 1,
+                    "successes": EgressUsage.successes + success,
+                    "blocks": EgressUsage.blocks + block,
+                    "errors": EgressUsage.errors + error,
+                    "last_latency_ms": func.coalesce(
+                        statement.excluded.last_latency_ms, EgressUsage.last_latency_ms
+                    ),
+                },
+            )
+            await session.execute(statement)
+            await session.commit()
 
-    def today(self, egress: str) -> dict[str, Any]:
-        with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT requests, successes, blocks, errors, last_latency_ms
-                FROM egress_usage WHERE day = ? AND egress = ?
-                """,
-                (_today(), egress),
-            ).fetchone()
+    async def today(self, egress: str) -> dict[str, Any]:
+        async with self.db.session() as session:
+            row = await session.scalar(
+                select(EgressUsage).where(
+                    EgressUsage.day == _today(), EgressUsage.egress == egress
+                )
+            )
         if row is None:
-            return {
-                "requests": 0,
-                "successes": 0,
-                "blocks": 0,
-                "errors": 0,
-                "last_latency_ms": None,
-            }
+            return {"requests": 0, "successes": 0, "blocks": 0, "errors": 0, "last_latency_ms": None}
         return {
-            "requests": int(row[0]),
-            "successes": int(row[1]),
-            "blocks": int(row[2]),
-            "errors": int(row[3]),
-            "last_latency_ms": row[4],
+            "requests": int(row.requests),
+            "successes": int(row.successes),
+            "blocks": int(row.blocks),
+            "errors": int(row.errors),
+            "last_latency_ms": row.last_latency_ms,
         }
 
-    def load_exit_state(self, key: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT cooldown_until, retired, consecutive_blocks, last_kind, last_error
-                FROM exit_state WHERE key = ?
-                """,
-                (key,),
-            ).fetchone()
+    async def load_exit_state(self, key: str) -> dict[str, Any] | None:
+        async with self.db.session() as session:
+            row = await session.get(ExitStateRow, key)
         if row is None:
             return None
+        cooldown = row.cooldown_until.timestamp() if row.cooldown_until else 0.0
         return {
-            "cooldown_until": float(row[0] or 0),
-            "retired": bool(row[1]),
-            "consecutive_blocks": int(row[2] or 0),
-            "last_kind": row[3],
-            "last_error": row[4],
+            "cooldown_until": float(cooldown or 0),
+            "retired": bool(row.retired),
+            "consecutive_blocks": int(row.consecutive_blocks or 0),
+            "last_kind": row.last_kind,
+            "last_error": row.last_error,
         }
 
-    def save_exit_state(
+    async def save_exit_state(
         self,
         key: str,
         *,
@@ -126,73 +92,83 @@ class UsageStore:
         last_kind: str | None,
         last_error: str | None,
     ) -> None:
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO exit_state
-                    (key, cooldown_until, retired, consecutive_blocks, last_kind, last_error, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    cooldown_until = excluded.cooldown_until,
-                    retired = excluded.retired,
-                    consecutive_blocks = excluded.consecutive_blocks,
-                    last_kind = excluded.last_kind,
-                    last_error = excluded.last_error,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    key,
-                    cooldown_until,
-                    int(retired),
-                    consecutive_blocks,
-                    last_kind,
-                    last_error,
-                    time.time(),
-                ),
+        cooldown = (
+            datetime.fromtimestamp(cooldown_until, tz=timezone.utc)
+            if cooldown_until and cooldown_until > 0
+            else None
+        )
+        async with self.db.session() as session:
+            statement = pg_insert(ExitStateRow).values(
+                key=key,
+                cooldown_until=cooldown,
+                retired=retired,
+                consecutive_blocks=consecutive_blocks,
+                last_kind=last_kind,
+                last_error=last_error,
+                updated_at=utcnow(),
             )
-            self._connection.commit()
+            statement = statement.on_conflict_do_update(
+                index_elements=[ExitStateRow.key],
+                set_={
+                    "cooldown_until": statement.excluded.cooldown_until,
+                    "retired": statement.excluded.retired,
+                    "consecutive_blocks": statement.excluded.consecutive_blocks,
+                    "last_kind": statement.excluded.last_kind,
+                    "last_error": statement.excluded.last_error,
+                    "updated_at": statement.excluded.updated_at,
+                },
+            )
+            await session.execute(statement)
+            await session.commit()
 
-    def history(self, days: int = 7) -> list[dict[str, Any]]:
+    async def history(self, days: int = 7) -> list[dict[str, Any]]:
         days = max(1, min(days, 365))
-        start = (datetime.now(timezone.utc).date() - timedelta(days=days - 1)).isoformat()
-        with self._lock:
-            rows = self._connection.execute(
-                """
-                SELECT day, egress, requests, successes, blocks, errors, last_latency_ms
-                FROM egress_usage
-                WHERE day >= ?
-                ORDER BY day DESC, egress ASC
-                """,
-                (start,),
-            ).fetchall()
+        start = _today() - timedelta(days=days - 1)
+        async with self.db.session() as session:
+            rows = (
+                await session.scalars(
+                    select(EgressUsage)
+                    .where(EgressUsage.day >= start)
+                    .order_by(EgressUsage.day.desc(), EgressUsage.egress.asc())
+                )
+            ).all()
         return [
             {
-                "day": row[0],
-                "egress": row[1],
-                "requests": int(row[2]),
-                "successes": int(row[3]),
-                "blocks": int(row[4]),
-                "errors": int(row[5]),
-                "last_latency_ms": row[6],
+                "day": row.day.isoformat(),
+                "egress": row.egress,
+                "requests": int(row.requests),
+                "successes": int(row.successes),
+                "blocks": int(row.blocks),
+                "errors": int(row.errors),
+                "last_latency_ms": row.last_latency_ms,
             }
             for row in rows
         ]
 
-    def summary(self, days: int = 7) -> dict[str, Any]:
-        rows = self.history(days)
-        requests = sum(row["requests"] for row in rows)
-        successes = sum(row["successes"] for row in rows)
-        blocks = sum(row["blocks"] for row in rows)
-        errors = sum(row["errors"] for row in rows)
+    async def summary(self, days: int = 7) -> dict[str, Any]:
+        days = max(1, min(days, 365))
+        start = _today() - timedelta(days=days - 1)
+        async with self.db.session() as session:
+            row = (
+                await session.execute(
+                    select(
+                        func.coalesce(func.sum(EgressUsage.requests), 0),
+                        func.coalesce(func.sum(EgressUsage.successes), 0),
+                        func.coalesce(func.sum(EgressUsage.blocks), 0),
+                        func.coalesce(func.sum(EgressUsage.errors), 0),
+                    ).where(EgressUsage.day >= start)
+                )
+            ).one()
+        requests = int(row[0] or 0)
+        successes = int(row[1] or 0)
         return {
             "days": days,
             "requests": requests,
             "successes": successes,
-            "blocks": blocks,
-            "errors": errors,
+            "blocks": int(row[2] or 0),
+            "errors": int(row[3] or 0),
             "success_rate": round(successes / requests, 4) if requests else None,
         }
 
-    def close(self) -> None:
-        with self._lock:
-            self._connection.close()
+    async def close(self) -> None:
+        return None

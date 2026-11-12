@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.fetchers.mock import MockFetcher
 from app.main import create_app
+from tests.db_utils import TEST_DATABASE_URL
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PRODUCT_FIXTURE = FIXTURES / "amazon_ae_product.html.gz"
@@ -17,13 +18,12 @@ PASSWORD = "Password123!"
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
-        database_path=tmp_path / "cache.sqlite3",
-        usage_database_path=tmp_path / "usage.sqlite3",
-        api_database_path=tmp_path / "api.sqlite3",
-        block_probe_db_path=tmp_path / "block_probe.sqlite3",
+        database_url=TEST_DATABASE_URL,
+        db_auto_create=True,
         egress_config_path=tmp_path / "egresses.yaml",
         fetch_backend="mock",
         api_require_key=True,
+        admin_token="test-admin",
         jwt_secret="test-jwt-secret",
         wait_ms_default=2000,
         wait_ms_max=5000,
@@ -44,12 +44,34 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _create_user(
+    client: TestClient,
+    *,
+    email: str,
+    name: str,
+    role: str = "user",
+    daily_quota: int = 1000,
+) -> dict:
+    response = client.post(
+        "/admin/api/users",
+        headers={"X-Admin-Token": "test-admin"},
+        json={
+            "email": email,
+            "name": name,
+            "password": PASSWORD,
+            "role": role,
+            "daily_quota": daily_quota,
+            "active": True,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def test_login_refresh_me_and_logout_blacklist(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
-        app.state.auth_store.create_user(
-            email="user@test", name="User", password=PASSWORD, role="user"
-        )
+        _create_user(client, email="user@test", name="User")
         access = _login(client, "user@test")
         me = client.get("/auth/me", headers=_auth(access))
         assert me.status_code == 200
@@ -69,9 +91,7 @@ def test_login_refresh_me_and_logout_blacklist(tmp_path: Path) -> None:
 def test_refresh_reuse_revokes_family(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
-        app.state.auth_store.create_user(
-            email="reuse@test", name="Reuse", password=PASSWORD, role="user"
-        )
+        _create_user(client, email="reuse@test", name="Reuse")
         _login(client, "reuse@test")
         old_refresh = client.cookies.get("amazon_ae_refresh")
         assert old_refresh
@@ -88,12 +108,8 @@ def test_refresh_reuse_revokes_family(tmp_path: Path) -> None:
 def test_jwt_api_usage_abac_and_admin_analytics(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
-        app.state.auth_store.create_user(
-            email="admin@test", name="Admin", password=PASSWORD, role="admin"
-        )
-        app.state.auth_store.create_user(
-            email="api@test", name="API User", password=PASSWORD, role="user", daily_quota=10
-        )
+        _create_user(client, email="admin@test", name="Admin", role="admin")
+        _create_user(client, email="api@test", name="API User", daily_quota=10)
         user_access = _login(client, "api@test")
         user_headers = _auth(user_access)
 
@@ -149,12 +165,8 @@ def test_jwt_api_usage_abac_and_admin_analytics(tmp_path: Path) -> None:
 def test_admin_can_revoke_user_access_token(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
-        app.state.auth_store.create_user(
-            email="admin2@test", name="Admin", password=PASSWORD, role="admin"
-        )
-        user = app.state.auth_store.create_user(
-            email="revoke@test", name="Revoke", password=PASSWORD, role="user"
-        )
+        _create_user(client, email="admin2@test", name="Admin", role="admin")
+        user = _create_user(client, email="revoke@test", name="Revoke")
         user_access = _login(client, "revoke@test")
         admin_access = _login(client, "admin2@test")
 
@@ -173,9 +185,7 @@ def test_admin_can_revoke_user_access_token(tmp_path: Path) -> None:
 def test_quota_blocks_api_but_not_account_pages(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
-        app.state.auth_store.create_user(
-            email="quota@test", name="Quota", password=PASSWORD, role="user", daily_quota=1
-        )
+        _create_user(client, email="quota@test", name="Quota", daily_quota=1)
         access = _login(client, "quota@test")
         headers = _auth(access)
 
@@ -194,3 +204,31 @@ def test_admin_api_has_no_anonymous_loopback_bypass(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         assert client.get("/admin/api/users").status_code == 401
+
+
+def test_admin_user_list_is_not_n_plus_one(tmp_path: Path) -> None:
+    from sqlalchemy import event
+
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        for index in range(8):
+            _create_user(client, email=f"list{index}@test", name=f"List {index}")
+        _create_user(client, email="list-admin@test", name="List Admin", role="admin")
+        token = _login(client, "list-admin@test")
+
+        statements: list[str] = []
+
+        def before_cursor_execute(_conn, _cursor, statement, _params, _context, _many):
+            statements.append(statement)
+
+        engine = app.state.db.engine.sync_engine
+        event.listen(engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            response = client.get("/admin/api/users", headers=_auth(token))
+        finally:
+            event.remove(engine, "before_cursor_execute", before_cursor_execute)
+
+        assert response.status_code == 200
+        assert len(response.json()["users"]) == 9
+        selects = [item for item in statements if item.lstrip().upper().startswith("SELECT")]
+        assert len(selects) <= 10

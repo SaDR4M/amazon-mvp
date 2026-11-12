@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import secrets
-import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials
+from sqlalchemy.exc import IntegrityError
 
-from app.auth_deps import extract_bearer
+from app.auth_deps import credentials_token, http_bearer
 from app.egress_config import EgressConfig
 from app.jwt_service import TokenError, verify_access
 from app.errors import ConfigValidationError, NotImplementedFeatureError
@@ -24,17 +25,24 @@ from app.models import (
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
+admin_token_header = APIKeyHeader(
+    name="X-Admin-Token",
+    auto_error=False,
+    scheme_name="AdminToken",
+    description="Legacy admin token from `ADMIN_TOKEN`; JWT admin access tokens are preferred.",
+)
+
 
 async def require_admin(
     request: Request,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
-    authorization: str | None = Header(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Security(http_bearer),
+    x_admin_token: str | None = Security(admin_token_header),
 ) -> None:
     settings = request.app.state.settings
-    token = extract_bearer(authorization)
+    token = credentials_token(credentials)
     if token:
         try:
-            user, payload = verify_access(token, settings, request.app.state.auth_store)
+            user, payload = await verify_access(token, settings, request.app.state.auth_store)
         except TokenError as exc:
             raise HTTPException(
                 status_code=401,
@@ -74,11 +82,12 @@ def _auth_store(request: Request):
     return request.app.state.auth_store
 
 
-def _token_expiry(token: dict) -> float:
+def _token_expiry(token: dict) -> datetime:
     try:
-        return datetime.fromisoformat(token["expires_at"]).timestamp()
+        value = datetime.fromisoformat(token["expires_at"])
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     except Exception:
-        return 0.0
+        return datetime.now(timezone.utc)
 
 
 @router.get("/api/overview", dependencies=[Depends(require_admin)])
@@ -89,11 +98,11 @@ async def overview(request: Request):
         "egresses": fetcher.snapshot(),
         "exits": fetcher.exits_snapshot(),
         "stats": request.app.state.stats.snapshot(),
-        "cache_entries": request.app.state.cache.count(),
-        "usage_today": usage.summary(1),
-        "usage_7d": usage.summary(7),
-        "api_today": _api_store(request).admin_summary(1),
-        "api_7d": _api_store(request).admin_summary(7),
+        "cache_entries": await request.app.state.cache.count(),
+        "usage_today": await usage.summary(1),
+        "usage_7d": await usage.summary(7),
+        "api_today": await _api_store(request).admin_summary(1),
+        "api_7d": await _api_store(request).admin_summary(7),
         "test_url": request.app.state.settings.admin_test_url,
     }
 
@@ -171,8 +180,8 @@ async def usage_history(
     usage = _usage(request)
     return {
         "days": days,
-        "summary": usage.summary(days),
-        "rows": usage.history(days),
+        "summary": await usage.summary(days),
+        "rows": await usage.history(days),
     }
 
 
@@ -199,19 +208,19 @@ async def block_probes(
 ):
     store = request.app.state.block_probes
     return {
-        "runs": store.snapshot(limit=limit),
-        "db": str(request.app.state.settings.block_probe_db_path),
+        "runs": await store.snapshot(limit=limit),
+        "db": "postgresql",
     }
 
 
 @router.get("/api/clients", dependencies=[Depends(require_admin)])
 async def list_clients(request: Request):
-    return {"clients": _api_store(request).list_clients()}
+    return {"clients": await _api_store(request).list_clients()}
 
 
 @router.post("/api/clients", dependencies=[Depends(require_admin)])
 async def create_client(payload: ApiClientCreate, request: Request):
-    return _api_store(request).create_client(
+    return await _api_store(request).create_client(
         name=payload.name,
         email=payload.email,
         notes=payload.notes,
@@ -224,7 +233,7 @@ async def update_client(client_id: str, payload: ApiClientUpdate, request: Reque
     patch = payload.model_dump(exclude_unset=True)
     if not patch:
         raise HTTPException(status_code=422, detail="No fields to update")
-    updated = _api_store(request).update_client(client_id, patch)
+    updated = await _api_store(request).update_client(client_id, patch)
     if updated is None:
         raise HTTPException(status_code=404, detail="API client not found")
     return updated
@@ -233,22 +242,22 @@ async def update_client(client_id: str, payload: ApiClientUpdate, request: Reque
 @router.get("/api/clients/{client_id}/keys", dependencies=[Depends(require_admin)])
 async def list_client_keys(client_id: str, request: Request):
     store = _api_store(request)
-    if store.get_client(client_id) is None:
+    if await store.get_client(client_id) is None:
         raise HTTPException(status_code=404, detail="API client not found")
-    return {"keys": store.list_keys(client_id)}
+    return {"keys": await store.list_keys(client_id)}
 
 
 @router.post("/api/clients/{client_id}/keys", dependencies=[Depends(require_admin)])
 async def create_client_key(client_id: str, payload: ApiKeyCreate, request: Request):
     try:
-        return _api_store(request).create_key(client_id, payload.label)
+        return await _api_store(request).create_key(client_id, payload.label)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="API client not found") from exc
 
 
 @router.post("/api/keys/{key_id}/revoke", dependencies=[Depends(require_admin)])
 async def revoke_client_key(key_id: str, request: Request):
-    if not _api_store(request).revoke_key(key_id):
+    if not await _api_store(request).revoke_key(key_id):
         raise HTTPException(status_code=404, detail="Key not found or already revoked")
     return {"revoked": key_id}
 
@@ -260,12 +269,12 @@ async def client_usage(
     days: int = Query(default=7, ge=1, le=90),
 ):
     store = _api_store(request)
-    if store.get_client(client_id) is None:
+    if await store.get_client(client_id) is None:
         raise HTTPException(status_code=404, detail="API client not found")
     return {
         "client_id": client_id,
-        "summary": store.usage_summary(client_id, days),
-        "recent": store.recent_events(client_id, 100),
+        "summary": await store.usage_summary(client_id, days),
+        "recent": await store.recent_events(client_id, 100),
     }
 
 
@@ -276,8 +285,8 @@ async def api_activity(
 ):
     store = _api_store(request)
     return {
-        "summary": store.admin_summary(7),
-        "events": store.recent_events(None, limit),
+        "summary": await store.admin_summary(7),
+        "events": await store.recent_events(None, limit),
     }
 
 
@@ -285,9 +294,9 @@ async def api_activity(
 async def api_overview(request: Request):
     store = _api_store(request)
     return {
-        "today": store.admin_summary(1),
-        "seven_days": store.admin_summary(7),
-        "clients": store.list_clients(),
+        "today": await store.admin_summary(1),
+        "seven_days": await store.admin_summary(7),
+        "clients": await store.list_clients(),
     }
 
 
@@ -298,17 +307,22 @@ async def api_overview(request: Request):
 async def list_users(request: Request):
     auth = _auth_store(request)
     api = _api_store(request)
+    users = await auth.list_users()
+    user_ids = [user["id"] for user in users]
+    tokens_by_user = await auth.list_tokens_for_users(user_ids)
+    usage_today = await api.usage_summaries_users(user_ids, 1)
+    usage_7d = await api.usage_summaries_users(user_ids, 7)
     result = []
-    for user in auth.list_users():
-        tokens = auth.list_tokens(user["id"])
+    for user in users:
+        tokens = tokens_by_user.get(user["id"], [])
         result.append(
             {
                 **user,
                 "tokens": tokens,
                 "token_count": len(tokens),
                 "active_tokens": sum(1 for token in tokens if token["active"]),
-                "usage_today": api.usage_summary_user(user["id"], 1),
-                "usage_7d": api.usage_summary_user(user["id"], 7),
+                "usage_today": usage_today.get(user["id"], {}),
+                "usage_7d": usage_7d.get(user["id"], {}),
             }
         )
     return {"users": result}
@@ -317,7 +331,7 @@ async def list_users(request: Request):
 @router.post("/api/users", dependencies=[Depends(require_admin)])
 async def create_user(payload: UserCreate, request: Request):
     try:
-        user = _auth_store(request).create_user(
+        user = await _auth_store(request).create_user(
             email=payload.email,
             name=payload.name,
             password=payload.password,
@@ -325,7 +339,7 @@ async def create_user(payload: UserCreate, request: Request):
             daily_quota=payload.daily_quota,
             active=payload.active,
         )
-    except sqlite3.IntegrityError as exc:
+    except IntegrityError as exc:
         raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
     return user
 
@@ -335,7 +349,10 @@ async def update_user(user_id: str, payload: UserUpdate, request: Request):
     patch = payload.model_dump(exclude_unset=True)
     if not patch:
         raise HTTPException(status_code=422, detail="No fields to update")
-    updated = _auth_store(request).update_user(user_id, patch)
+    try:
+        updated = await _auth_store(request).update_user(user_id, patch)
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found")
     return updated
@@ -343,19 +360,19 @@ async def update_user(user_id: str, payload: UserUpdate, request: Request):
 
 @router.post("/api/users/{user_id}/password", dependencies=[Depends(require_admin)])
 async def set_user_password(user_id: str, payload: PasswordUpdate, request: Request):
-    if _auth_store(request).get_user(user_id) is None:
+    if await _auth_store(request).get_user(user_id) is None:
         raise HTTPException(status_code=404, detail="User not found")
-    _auth_store(request).set_password(user_id, payload.password)
-    _auth_store(request).revoke_user_tokens(user_id)
+    await _auth_store(request).set_password(user_id, payload.password)
+    await _auth_store(request).revoke_user_tokens(user_id)
     return {"updated": user_id, "sessions_revoked": True}
 
 
 @router.get("/api/users/{user_id}/tokens", dependencies=[Depends(require_admin)])
 async def user_tokens(user_id: str, request: Request):
     auth = _auth_store(request)
-    if auth.get_user(user_id) is None:
+    if await auth.get_user(user_id) is None:
         raise HTTPException(status_code=404, detail="User not found")
-    return {"tokens": auth.list_tokens(user_id)}
+    return {"tokens": await auth.list_tokens(user_id)}
 
 
 @router.get("/api/tokens", dependencies=[Depends(require_admin)])
@@ -364,30 +381,32 @@ async def all_tokens(
     user_id: str | None = Query(default=None),
     active_only: bool = Query(default=True),
 ):
-    return {"tokens": _auth_store(request).list_tokens(user_id, active_only=active_only)}
+    return {"tokens": await _auth_store(request).list_tokens(user_id, active_only=active_only)}
 
 
 @router.post("/api/tokens/{jti}/revoke", dependencies=[Depends(require_admin)])
 async def revoke_token(jti: str, request: Request):
     auth = _auth_store(request)
-    token = auth.get_token(jti)
+    token = await auth.get_token(jti)
     if token is None:
         raise HTTPException(status_code=404, detail="Token not found")
     if token["token_type"] == "access":
-        auth.blacklist_access(jti, token["user_id"], _token_expiry(token), "admin_revoke")
-    auth.revoke_token(jti)
+        await auth.blacklist_access(jti, token["user_id"], _token_expiry(token), "admin_revoke")
+    await auth.revoke_token(jti)
     return {"revoked": jti}
 
 
 @router.post("/api/users/{user_id}/tokens/revoke-all", dependencies=[Depends(require_admin)])
 async def revoke_user_tokens(user_id: str, request: Request):
     auth = _auth_store(request)
-    if auth.get_user(user_id) is None:
+    if await auth.get_user(user_id) is None:
         raise HTTPException(status_code=404, detail="User not found")
-    for token in auth.list_tokens(user_id, active_only=True):
+    for token in await auth.list_tokens(user_id, active_only=True):
         if token["token_type"] == "access":
-            auth.blacklist_access(token["jti"], user_id, _token_expiry(token), "admin_revoke_all")
-    count = auth.revoke_user_tokens(user_id)
+            await auth.blacklist_access(
+                token["jti"], user_id, _token_expiry(token), "admin_revoke_all"
+            )
+    count = await auth.revoke_user_tokens(user_id)
     return {"revoked": count, "user_id": user_id}
 
 
@@ -397,21 +416,21 @@ async def analytics_usage(
     bucket: str = Query(default="hour", pattern="^(hour|day|month)$"),
     user_id: str | None = Query(default=None),
 ):
-    return _api_store(request).usage_series(bucket=bucket, user_id=user_id)
+    return await _api_store(request).usage_series(bucket=bucket, user_id=user_id)
 
 
 @router.get("/api/analytics/summary", dependencies=[Depends(require_admin)])
 async def analytics_summary(request: Request):
     auth = _auth_store(request)
     api = _api_store(request)
-    users = auth.list_users()
-    tokens = auth.list_tokens(active_only=True)
+    users = await auth.list_users()
+    tokens = await auth.list_tokens(active_only=True)
     return {
         "users": len(users),
         "active_users": sum(1 for user in users if user["active"]),
         "active_tokens": len(tokens),
         "active_access_tokens": sum(1 for token in tokens if token["token_type"] == "access"),
         "active_refresh_tokens": sum(1 for token in tokens if token["token_type"] == "refresh"),
-        "usage_today": api.admin_summary(1),
-        "usage_7d": api.admin_summary(7),
+        "usage_today": await api.admin_summary(1),
+        "usage_7d": await api.admin_summary(7),
     }

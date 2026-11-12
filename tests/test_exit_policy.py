@@ -7,10 +7,12 @@ import pytest
 import yaml
 
 from app.config import Settings
+from app.db.engine import Database
 from app.errors import AllEgressesBlockedError, BlockedError
 from app.fetchers.curl import CurlFetcher
 from app.fetchers.policy import classify, cooldown_seconds
 from app.services.usage import UsageStore
+from tests.db_utils import TEST_DATABASE_URL
 
 PRODUCT = "<html><span id='productTitle'>Keyboard</span>" + "x" * 30000 + "</html>"
 AUTOMATED = "<html>To discuss automated access to Amazon data please contact api-services-support@amazon.com</html>"
@@ -36,7 +38,7 @@ def test_cooldown_escalates_and_captcha_has_minimum() -> None:
     assert cooldown_seconds("captcha", 1) == 21600
 
 
-def _fetcher(tmp_path: Path, ports: list[tuple[str, str]]) -> tuple[CurlFetcher, UsageStore]:
+def _fetcher(tmp_path: Path, ports: list[tuple[str, str]]) -> tuple[CurlFetcher, Database]:
     path = tmp_path / "egresses.yaml"
     path.write_text(
         yaml.safe_dump(
@@ -53,20 +55,21 @@ def _fetcher(tmp_path: Path, ports: list[tuple[str, str]]) -> tuple[CurlFetcher,
     settings = Settings(
         _env_file=None,
         egress_config_path=path,
-        database_path=tmp_path / "cache.sqlite3",
-        usage_database_path=tmp_path / "usage.sqlite3",
+        database_url=TEST_DATABASE_URL,
         min_request_gap_seconds=0,
         gap_jitter=0,
         block_retire_after=4,
         daily_budget_per_ip=150,
         allow_unverified_exits=True,
     )
-    usage = UsageStore(tmp_path / "usage.sqlite3")
-    return CurlFetcher(settings, usage=usage), usage
+    db = Database(TEST_DATABASE_URL)
+    usage = UsageStore(db)
+    return CurlFetcher(settings, usage=usage), db
 
 
-def test_ports_on_same_ip_share_one_exit(tmp_path: Path) -> None:
-    fetcher, usage = _fetcher(
+@pytest.mark.asyncio
+async def test_ports_on_same_ip_share_one_exit(tmp_path: Path) -> None:
+    fetcher, db = _fetcher(
         tmp_path,
         [("a", "socks5h://127.0.0.1:20001"), ("b", "socks5h://127.0.0.1:20002"),
          ("c", "socks5h://127.0.0.1:20003")],
@@ -83,11 +86,12 @@ def test_ports_on_same_ip_share_one_exit(tmp_path: Path) -> None:
     assert [port.name for port in shared.ports] == ["a", "b"]
     assert shared.pick_port().name == "a"
     assert fetcher.exit_for_port("c") is not shared
-    usage.close()
+    await db.dispose()
 
 
-def test_block_clears_cookie_cools_down_and_retires(tmp_path: Path) -> None:
-    fetcher, usage = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
+@pytest.mark.asyncio
+async def test_block_clears_cookie_cools_down_and_retires(tmp_path: Path) -> None:
+    fetcher, db = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
     fetcher._discovered = {"socks5h://127.0.0.1:20001": "203.0.113.5"}
     fetcher._load_exits()
     exit_state = fetcher.exit_for_port("a")
@@ -95,59 +99,61 @@ def test_block_clears_cookie_cools_down_and_retires(tmp_path: Path) -> None:
 
     exit_state.cookie_path.parent.mkdir(parents=True, exist_ok=True)
     exit_state.cookie_path.write_text("session", encoding="utf-8")
-    exit_state._on_block("automated_access", port, 200)
+    await exit_state._on_block("automated_access", port, 200)
     assert not exit_state.cookie_path.exists()
     assert exit_state.cooling
     assert 880 < exit_state.cooldown_until - time.time() <= 900
     assert not exit_state.available()
 
     for _ in range(3):
-        exit_state._on_block("automated_access", port, 200)
+        await exit_state._on_block("automated_access", port, 200)
     assert exit_state.retired
     assert exit_state.retry_after() == 86400
-    usage.close()
+    await db.dispose()
 
 
-def test_exit_cooldown_and_retirement_persist_across_restart(tmp_path: Path) -> None:
-    fetcher, usage = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
+@pytest.mark.asyncio
+async def test_exit_cooldown_and_retirement_persist_across_restart(tmp_path: Path) -> None:
+    fetcher, db = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
     exit_state = fetcher.exit_for_port("a")
     for _ in range(4):
-        exit_state._on_block("automated_access", fetcher.ports["a"], 200)
+        await exit_state._on_block("automated_access", fetcher.ports["a"], 200)
     assert exit_state.retired
 
-    restarted = CurlFetcher(fetcher.settings, usage=usage)
+    restarted = CurlFetcher(fetcher.settings, usage=UsageStore(db))
+    await restarted.initialize()
     restored = restarted.exit_for_port("a")
     assert restored is not None
     assert restored.retired
     assert restored.consecutive_blocks == 4
     assert restored.cooldown_until > time.time()
-    usage.close()
+    await db.dispose()
 
 
 @pytest.mark.asyncio
 async def test_reset_restores_retired_exit(tmp_path: Path) -> None:
-    fetcher, usage = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
+    fetcher, db = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
     fetcher._discovered = {"socks5h://127.0.0.1:20001": "203.0.113.5"}
     fetcher._load_exits()
     exit_state = fetcher.exit_for_port("a")
     for _ in range(4):
-        exit_state._on_block("automated_access", fetcher.ports["a"], 200)
+        await exit_state._on_block("automated_access", fetcher.ports["a"], 200)
     assert exit_state.retired
 
     await fetcher.reset_exit(exit_state.key)
     assert not exit_state.retired
     assert exit_state.consecutive_blocks == 0
     assert exit_state.available()
-    usage.close()
+    await db.dispose()
 
 
 @pytest.mark.asyncio
 async def test_fetch_on_retired_exit_is_refused_without_network(tmp_path: Path) -> None:
-    fetcher, usage = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
+    fetcher, db = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
     fetcher._discovered = {"socks5h://127.0.0.1:20001": "203.0.113.5"}
     fetcher._load_exits()
     exit_state = fetcher.exit_for_port("a")
     exit_state.retired = True
     with pytest.raises(AllEgressesBlockedError):
         await fetcher.fetch("https://www.amazon.ae/dp/B0CNT61VMZ")
-    usage.close()
+    await db.dispose()

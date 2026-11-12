@@ -3,7 +3,7 @@
 
 This is a deliberate, opt-in experiment. It sends product-page requests through
 one egress until Amazon blocks it, then probes at a slower interval until the
-block clears. Results go to SQLite and JSON under data/block_probe/.
+block clears. Results go to PostgreSQL and JSON under data/block_probe/.
 
 Examples:
   python scripts/block_probe.py --egress local-xray --interval 10 --max-requests 20 --release --yes
@@ -19,7 +19,6 @@ import json
 import os
 import re
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -31,6 +30,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
+from sqlalchemy import create_engine, update
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.db.base import Base
+from app.db.models import BlockProbeAttempt, BlockProbeRun
 
 DEFAULT_URLS = [
     "https://www.amazon.ae/dp/B0CNT61VMZ",
@@ -206,92 +211,122 @@ def fetch_once(
     }
 
 
-def init_db(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS block_probe_runs (
-            id TEXT PRIMARY KEY,
-            egress TEXT,
-            proxy_display TEXT,
-            started_at TEXT,
-            finished_at TEXT,
-            interval_s REAL,
-            max_requests INTEGER,
-            urls_json TEXT,
-            phase TEXT,
-            status TEXT,
-            attempts_before_block INTEGER,
-            successes_before_block INTEGER,
-            first_block_at TEXT,
-            released_at TEXT,
-            block_duration_s REAL,
-            block_reason TEXT,
-            last_error TEXT,
-            exit_ip_start TEXT,
-            exit_ip_end TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS block_probe_attempts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            phase TEXT NOT NULL,
-            started_at TEXT NOT NULL,
-            asin TEXT,
-            url TEXT,
-            http_status INTEGER,
-            latency_ms INTEGER,
-            transfer_bytes INTEGER,
-            body_bytes INTEGER,
-            classification TEXT,
-            reason TEXT
-        )
-        """
-    )
-    conn.commit()
-    return conn
+def parse_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
-def update_run(conn: sqlite3.Connection, run_id: str, **fields: Any) -> None:
-    if not fields:
-        return
-    columns = ", ".join(f"{key} = ?" for key in fields)
-    conn.execute(
-        f"UPDATE block_probe_runs SET {columns} WHERE id = ?",
-        (*fields.values(), run_id),
-    )
-    conn.commit()
+class ProbeDB:
+    def __init__(self, url: str) -> None:
+        if url.startswith("postgresql://"):
+            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+        self.engine = create_engine(url, pool_pre_ping=True)
+        Base.metadata.create_all(self.engine)
 
+    def create_run(
+        self,
+        *,
+        run_id: str,
+        egress: str,
+        proxy_display: str | None,
+        started_at: str,
+        interval_s: float,
+        max_requests: int,
+        urls: list[str],
+    ) -> None:
+        with Session(self.engine) as session:
+            session.add(
+                BlockProbeRun(
+                    id=run_id,
+                    egress=egress,
+                    proxy_display=proxy_display,
+                    started_at=parse_dt(started_at),
+                    interval_s=interval_s,
+                    max_requests=max_requests,
+                    urls_json=urls,
+                    phase="threshold",
+                    status="running",
+                )
+            )
+            session.commit()
 
-def insert_attempt(conn: sqlite3.Connection, run_id: str, seq: int, phase: str, url: str, attempt: dict) -> None:
-    conn.execute(
-        """
-        INSERT INTO block_probe_attempts
-            (run_id, seq, phase, started_at, asin, url, http_status, latency_ms,
-             transfer_bytes, body_bytes, classification, reason)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            run_id,
-            seq,
-            phase,
-            attempt["started_at"],
-            asin_from_url(url),
-            url,
-            attempt["http_status"],
-            attempt["latency_ms"],
-            attempt["transfer_bytes"],
-            attempt["body_bytes"],
-            attempt["classification"],
-            attempt["reason"],
-        ),
-    )
-    conn.commit()
+    def update_run(self, run_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        values = {
+            key: parse_dt(value) if key in {"started_at", "finished_at", "first_block_at", "released_at"} else value
+            for key, value in fields.items()
+        }
+        with Session(self.engine) as session:
+            session.execute(
+                update(BlockProbeRun).where(BlockProbeRun.id == run_id).values(**values)
+            )
+            session.commit()
+
+    def insert_attempt(
+        self,
+        *,
+        run_id: str,
+        seq: int,
+        phase: str,
+        url: str,
+        attempt: dict[str, Any],
+    ) -> None:
+        with Session(self.engine) as session:
+            session.add(
+                BlockProbeAttempt(
+                    run_id=run_id,
+                    seq=seq,
+                    phase=phase,
+                    started_at=parse_dt(attempt["started_at"]),
+                    asin=asin_from_url(url),
+                    url=url,
+                    http_status=attempt["http_status"],
+                    latency_ms=attempt["latency_ms"],
+                    transfer_bytes=attempt["transfer_bytes"],
+                    body_bytes=attempt["body_bytes"],
+                    classification=attempt["classification"],
+                    reason=attempt["reason"],
+                )
+            )
+            session.commit()
+
+    def run_record(self, run_id: str) -> dict[str, Any]:
+        with Session(self.engine) as session:
+            run = session.get(BlockProbeRun, run_id)
+            if run is None:
+                return {"id": run_id}
+            return {
+                "id": run.id,
+                "egress": run.egress,
+                "proxy_display": run.proxy_display,
+                "started_at": run.started_at.isoformat() if run.started_at else None,
+                "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+                "interval_s": run.interval_s,
+                "max_requests": run.max_requests,
+                "urls_json": run.urls_json,
+                "phase": run.phase,
+                "status": run.status,
+                "attempts_before_block": run.attempts_before_block,
+                "successes_before_block": run.successes_before_block,
+                "first_block_at": run.first_block_at.isoformat() if run.first_block_at else None,
+                "released_at": run.released_at.isoformat() if run.released_at else None,
+                "block_duration_s": run.block_duration_s,
+                "block_reason": run.block_reason,
+                "last_error": run.last_error,
+                "exit_ip_start": run.exit_ip_start,
+                "exit_ip_end": run.exit_ip_end,
+            }
+
+    def close(self) -> None:
+        self.engine.dispose()
 
 
 def write_report(out_dir: Path, run_id: str, run: dict, attempts: list[dict]) -> Path:
@@ -339,7 +374,7 @@ def main() -> int:
     parser.add_argument("--release-initial-delay", type=float, default=60.0, help="Seconds before first release probe")
     parser.add_argument("--release-interval", type=float, default=300.0, help="Seconds between release probes")
     parser.add_argument("--max-wait", type=float, default=6 * 3600, help="Max seconds to wait for release")
-    parser.add_argument("--db", default="data/block_probe.sqlite3")
+    parser.add_argument("--database-url", default=Settings().database_url)
     parser.add_argument("--out-dir", default="data/block_probe")
     parser.add_argument("--yes", action="store_true", help="Confirm this deliberately triggers Amazon blocking")
     args = parser.parse_args()
@@ -382,23 +417,20 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    db = Path(args.db)
-    conn = init_db(db)
+    database = ProbeDB(args.database_url)
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
     proxy_display = masked_proxy(proxy)
     started_at = now_iso()
-    conn.execute(
-        """
-        INSERT INTO block_probe_runs
-            (id, egress, proxy_display, started_at, interval_s, max_requests, urls_json,
-             phase, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (run_id, egress_name, proxy_display, started_at, args.interval, args.max_requests,
-         json.dumps(urls), "threshold", "running"),
+    database.create_run(
+        run_id=run_id,
+        egress=egress_name,
+        proxy_display=proxy_display,
+        started_at=started_at,
+        interval_s=args.interval,
+        max_requests=args.max_requests,
+        urls=urls,
     )
-    conn.commit()
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
@@ -442,7 +474,7 @@ def main() -> int:
             )
             seq += 1
             attempts_before_block = seq
-            insert_attempt(conn, run_id, seq, "threshold", url, attempt)
+            database.insert_attempt(run_id=run_id, seq=seq, phase="threshold", url=url, attempt=attempt)
             attempts.append({"seq": seq, "phase": "threshold", "url": url, **attempt})
             print(
                 f"#{seq:03d} {attempt['classification']:12} http={attempt['http_status']:3} "
@@ -466,8 +498,7 @@ def main() -> int:
         else:
             status = "no_block"
 
-        update_run(
-            conn,
+        database.update_run(
             run_id,
             phase="threshold",
             status=status,
@@ -479,7 +510,7 @@ def main() -> int:
         )
 
         if first_block_at and args.release and not _STOP:
-            update_run(conn, run_id, phase="release", status="blocked_waiting")
+            database.update_run(run_id, phase="release", status="blocked_waiting")
             print(
                 f"\nBLOCKED after {successes} successful requests "
                 f"(attempt #{attempts_before_block}). Waiting {args.release_initial_delay:.0f}s before release probes.",
@@ -505,7 +536,7 @@ def main() -> int:
                     out_dir=out_dir,
                 )
                 seq += 1
-                insert_attempt(conn, run_id, seq, "release", url, attempt)
+                database.insert_attempt(run_id=run_id, seq=seq, phase="release", url=url, attempt=attempt)
                 attempts.append({"seq": seq, "phase": "release", "url": url, **attempt})
                 print(
                     f"release #{release_seq:03d} +{elapsed_wait/60:5.1f}m "
@@ -528,8 +559,7 @@ def main() -> int:
                     ).total_seconds()
                 except ValueError:
                     block_duration = None
-            update_run(
-                conn,
+            database.update_run(
                 run_id,
                 phase="release",
                 status=status if status != "running" else "stopped",
@@ -544,23 +574,16 @@ def main() -> int:
             )
         else:
             exit_ip_end = get_exit_ip(proxy)
-            update_run(conn, run_id, exit_ip_end=exit_ip_end)
+            database.update_run(run_id, exit_ip_end=exit_ip_end)
     except Exception as exc:  # noqa: BLE001 - preserve partial results
         status = "error"
-        update_run(conn, run_id, status="error", last_error=str(exc)[:500])
+        database.update_run(run_id, status="error", last_error=str(exc)[:500])
         print(f"error: {exc}", file=sys.stderr, flush=True)
     finally:
         if _STOP and status not in {"released", "not_released", "no_block"}:
             status = "stopped"
-        update_run(conn, run_id, finished_at=now_iso(), status=status)
-        row = conn.execute("SELECT * FROM block_probe_runs WHERE id = ?", (run_id,)).fetchone()
-        columns = [
-            description[0]
-            for description in conn.execute(
-                "SELECT * FROM block_probe_runs WHERE id = ?", (run_id,)
-            ).description
-        ]
-        run_record = dict(zip(columns, row)) if row else {"id": run_id, "status": status}
+        database.update_run(run_id, finished_at=now_iso(), status=status)
+        run_record = database.run_record(run_id)
         report_path = write_report(out_dir, run_id, run_record, attempts)
         cookie_jar.unlink(missing_ok=True)
         print(
@@ -573,8 +596,8 @@ def main() -> int:
             flush=True,
         )
         print(f"\nreport={report_path}")
-        print(f"db={db}")
-        conn.close()
+        print(f"database=postgresql")
+        database.close()
 
     return 0 if status in {"released", "no_block", "blocked", "stopped"} else 1
 

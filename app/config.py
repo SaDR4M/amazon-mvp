@@ -18,10 +18,13 @@ class Settings(BaseSettings):
     port: int = 8000
     log_level: str = "INFO"
 
-    database_path: Path = Path("data/cache.sqlite3")
-    usage_database_path: Path = Path("data/usage.sqlite3")
-    api_database_path: Path = Path("data/api.sqlite3")
-    block_probe_db_path: Path = Path("data/block_probe.sqlite3")
+    database_url: str = (
+        "postgresql+psycopg://amazon_ae:amazon_ae@127.0.0.1:55432/amazon_ae"
+    )
+    db_echo: bool = False
+    db_auto_create: bool = True
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
     cache_ttl_seconds: int = 600
     save_raw_html: bool = False
     raw_html_dir: Path = Path("data/raw")

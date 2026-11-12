@@ -9,9 +9,11 @@ import pytest
 import yaml
 
 from app.config import Settings
+from app.db.engine import Database
 from app.errors import AllEgressesBlockedError
 from app.fetchers.curl import CurlFetcher
 from app.services.usage import UsageStore
+from tests.db_utils import TEST_DATABASE_URL
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -76,18 +78,21 @@ async def test_curl_fetcher_success_and_block(local_server, tmp_path):
         egress_config_path=config_path,
         request_timeout_seconds=10,
         egress_cooldown_seconds=2,
+        database_url=TEST_DATABASE_URL,
         min_request_gap_seconds=0,
         max_fetch_attempts=1,
         allow_unverified_exits=True,
     )
-    usage = UsageStore(tmp_path / "usage.sqlite3")
+    db = Database(TEST_DATABASE_URL)
+    usage = UsageStore(db)
     fetcher = CurlFetcher(settings, usage=usage)
+    await fetcher.initialize()
 
     result = await fetcher.fetch(f"{local_server}/product")
     assert "productTitle" in result.html
     assert result.egress == "local"
     assert result.elapsed_ms >= 0
-    today = usage.today("local")
+    today = await usage.today("local")
     assert today["requests"] == 1
     assert today["successes"] == 1
     assert fetcher.snapshot()[0]["today_requests"] == 1
@@ -95,7 +100,7 @@ async def test_curl_fetcher_success_and_block(local_server, tmp_path):
     with pytest.raises(AllEgressesBlockedError):
         await fetcher.fetch(f"{local_server}/block")
 
-    today = usage.today("local")
+    today = await usage.today("local")
     assert today["requests"] == 2
     assert today["blocks"] == 1
 
@@ -103,4 +108,4 @@ async def test_curl_fetcher_success_and_block(local_server, tmp_path):
         await fetcher.fetch(f"{local_server}/product")
 
     await fetcher.close()
-    usage.close()
+    await db.dispose()

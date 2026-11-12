@@ -16,6 +16,7 @@ from app.admin.routes import router as admin_router
 from app.api_auth import require_api_client
 from app.auth_routes import router as auth_router
 from app.config import Settings
+from app.db.engine import Database
 from app.errors import AppError, NotImplementedFeatureError
 from app.fetchers.base import Fetcher
 from app.fetchers.curl import CurlFetcher
@@ -68,17 +69,27 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
 
     @asynccontextmanager
     async def lifespan(app):
-        cache = ProductCache(settings.database_path)
-        usage = UsageStore(settings.usage_database_path)
-        api_store = ApiStore(settings.api_database_path)
-        auth_store = AuthStore(settings.api_database_path)
-        block_probes = BlockProbeStore(settings.block_probe_db_path)
+        db = Database(
+            settings.database_url,
+            echo=settings.db_echo,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+        )
+        if settings.db_auto_create:
+            await db.create_all()
+        cache = ProductCache(db)
+        usage = UsageStore(db)
+        api_store = ApiStore(db)
+        auth_store = AuthStore(db)
+        block_probes = BlockProbeStore(db)
+        if settings.api_key:
+            await api_store.ensure_client("legacy", "Legacy global API key", daily_quota=10**9)
         if (
             settings.bootstrap_admin_email
             and settings.bootstrap_admin_password
-            and auth_store.get_user_by_email(settings.bootstrap_admin_email) is None
+            and await auth_store.get_user_by_email(settings.bootstrap_admin_email) is None
         ):
-            auth_store.create_user(
+            await auth_store.create_user(
                 email=settings.bootstrap_admin_email,
                 name="Admin",
                 password=settings.bootstrap_admin_password,
@@ -91,9 +102,13 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         )
         stats = Stats()
         active_fetcher = fetcher or _build_fetcher(settings, config_store, usage)
+        initialize = getattr(active_fetcher, "initialize", None)
+        if initialize is not None:
+            await initialize()
         service = ProductService(active_fetcher, cache, stats, settings)
         jobs = JobManager(service, stats, settings)
         app.state.settings = settings
+        app.state.db = db
         app.state.cache = cache
         app.state.usage = usage
         app.state.api_store = api_store
@@ -111,16 +126,17 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 logger.info("exit discovery %s", summary)
             except Exception:  # noqa: BLE001 - keep serving with port-based exits
                 logger.exception("exit discovery failed; using port-based exits")
-        logger.info("service started backend=%s cache=%s", settings.fetch_backend, settings.database_path)
+        logger.info("service started backend=%s database=postgresql", settings.fetch_backend)
         try:
             yield
         finally:
             await jobs.close()
             await active_fetcher.close()
-            auth_store.close()
-            api_store.close()
-            usage.close()
-            cache.close()
+            await auth_store.close()
+            await api_store.close()
+            await usage.close()
+            await cache.close()
+            await db.dispose()
             logger.info("service stopped")
 
     app = FastAPI(
@@ -199,9 +215,9 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             client = getattr(request.state, "api_client", None)
             if client and client.get("client_id") != "anonymous" and client.get("auth_type") != "anonymous":
                 user_id = client.get("user_id")
-                client_id = client.get("client_id") or user_id
+                client_id = client.get("client_id")
                 try:
-                    request.app.state.api_store.record_event(
+                    await request.app.state.api_store.record_event(
                         client_id=client_id,
                         user_id=user_id,
                         key_id=client.get("key_id"),
@@ -259,7 +275,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         return {
             "status": "ok",
             "backend": request.app.state.settings.fetch_backend,
-            "cache_entries": request.app.state.cache.count(),
+            "cache_entries": await request.app.state.cache.count(),
             "stats": request.app.state.stats.snapshot(),
             "egresses": request.app.state.fetcher.snapshot(),
         }
@@ -271,7 +287,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             raise HTTPException(status_code=401, detail="Authentication required")
         store = request.app.state.api_store
         if client.get("user_id"):
-            user = request.app.state.auth_store.get_user(client["user_id"])
+            user = await request.app.state.auth_store.get_user(client["user_id"])
             if user is None:
                 raise HTTPException(status_code=401, detail="User not found")
             return {
@@ -281,9 +297,9 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 "email": user["email"],
                 "role": user["role"],
                 "daily_quota": user["daily_quota"],
-                "used_today": store.count_events_today_user(user["id"]),
-                "usage_today": store.usage_summary_user(user["id"], 1),
-                "usage_7d": store.usage_summary_user(user["id"], 7),
+                "used_today": await store.count_events_today_user(user["id"]),
+                "usage_today": await store.usage_summary_user(user["id"], 1),
+                "usage_7d": await store.usage_summary_user(user["id"], 7),
             }
         return {
             "client_id": client["client_id"],
@@ -291,9 +307,9 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "name": client["name"],
             "key_prefix": client.get("key_prefix"),
             "daily_quota": client["daily_quota"],
-            "used_today": store.count_events_today(client["client_id"]),
-            "usage_today": store.usage_summary(client["client_id"], 1),
-            "usage_7d": store.usage_summary(client["client_id"], 7),
+            "used_today": await store.count_events_today(client["client_id"]),
+            "usage_today": await store.usage_summary(client["client_id"], 1),
+            "usage_7d": await store.usage_summary(client["client_id"], 7),
         }
 
     @router.get("/usage", tags=["account"], summary="Current user/client usage and recent requests")
@@ -311,18 +327,18 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 "user_id": client["user_id"],
                 "name": client["name"],
                 "daily_quota": client["daily_quota"],
-                "used_today": store.count_events_today_user(client["user_id"]),
-                "summary": store.usage_summary_user(client["user_id"], days),
-                "recent": store.recent_events_user(client["user_id"], 50),
+                "used_today": await store.count_events_today_user(client["user_id"]),
+                "summary": await store.usage_summary_user(client["user_id"], days),
+                "recent": await store.recent_events_user(client["user_id"], 50),
             }
         return {
             "client_id": client["client_id"],
             "user_id": None,
             "name": client["name"],
             "daily_quota": client["daily_quota"],
-            "used_today": store.count_events_today(client["client_id"]),
-            "summary": store.usage_summary(client["client_id"], days),
-            "recent": store.recent_events(client["client_id"], 50),
+            "used_today": await store.count_events_today(client["client_id"]),
+            "summary": await store.usage_summary(client["client_id"], days),
+            "recent": await store.recent_events(client["client_id"], 50),
         }
 
     @router.get("/usage/series", tags=["account"], summary="Usage timeseries for charts")
@@ -333,7 +349,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         client = request.state.api_client
         if not client.get("user_id"):
             raise HTTPException(status_code=401, detail="JWT user required")
-        return request.app.state.api_store.usage_series(bucket=bucket, user_id=client["user_id"])
+        return await request.app.state.api_store.usage_series(bucket=bucket, user_id=client["user_id"])
 
     @router.get("/history", tags=["account"], summary="Recent API request history")
     async def my_history(
@@ -343,7 +359,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         client = request.state.api_client
         if not client.get("user_id"):
             raise HTTPException(status_code=401, detail="JWT user required")
-        return {"events": request.app.state.api_store.recent_events_user(client["user_id"], limit)}
+        return {"events": await request.app.state.api_store.recent_events_user(client["user_id"], limit)}
 
     @router.get(
         "/egresses",
@@ -387,7 +403,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         stats: Stats = request.app.state.stats
 
         if not payload.refresh:
-            cached = service.get_cached(parsed)
+            cached = await service.get_cached(parsed)
             if cached is not None:
                 stats.cache_hits += 1
                 return JSONResponse(
@@ -453,7 +469,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         if marketplace != "amazon.ae":
             raise HTTPException(status_code=422, detail="Only amazon.ae is supported")
         parsed = parse_amazon_url(f"https://www.amazon.ae/dp/{asin}")
-        cached = request.app.state.service.get_cached(parsed)
+        cached = await request.app.state.service.get_cached(parsed)
         if cached is None:
             raise HTTPException(status_code=404, detail="Product is not in cache")
         request.app.state.stats.cache_hits += 1

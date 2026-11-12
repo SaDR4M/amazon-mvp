@@ -7,11 +7,13 @@ from fastapi.testclient import TestClient
 
 from app.admin.config_store import ConfigStore
 from app.config import Settings
+from app.db.engine import Database
 from app.egress_config import EgressConfig, masked_proxy
 from app.errors import ConfigConflictError, ConfigValidationError
 from app.fetchers.curl import CurlFetcher
 from app.main import create_app
 from app.services.usage import UsageStore
+from tests.db_utils import TEST_DATABASE_URL
 
 
 def test_config_store_crud_and_backup(tmp_path: Path) -> None:
@@ -55,33 +57,33 @@ def test_masked_proxy_hides_credentials() -> None:
     assert masked_proxy("http://user:pass@127.0.0.1:8080") == "http://***@127.0.0.1:8080"
 
 
-def test_usage_store_records_today_and_history(tmp_path: Path) -> None:
-    store = UsageStore(tmp_path / "usage.sqlite3")
-    store.record("uae-1", "success", 5700)
-    store.record("uae-1", "success", 6100)
-    store.record("uae-1", "blocked", 900)
-    today = store.today("uae-1")
+@pytest.mark.asyncio
+async def test_usage_store_records_today_and_history() -> None:
+    db = Database(TEST_DATABASE_URL)
+    store = UsageStore(db)
+    await store.record("uae-1", "success", 5700)
+    await store.record("uae-1", "success", 6100)
+    await store.record("uae-1", "blocked", 900)
+    today = await store.today("uae-1")
     assert today["requests"] == 3
     assert today["successes"] == 2
     assert today["blocks"] == 1
     assert today["errors"] == 0
     assert today["last_latency_ms"] == 900
-    summary = store.summary(7)
+    summary = await store.summary(7)
     assert summary["requests"] == 3
     assert summary["successes"] == 2
     assert summary["blocks"] == 1
-    assert len(store.history(7)) >= 1
-    store.close()
+    assert len(await store.history(7)) >= 1
+    await db.dispose()
 
 
 def test_admin_api_crud(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
-        database_path=tmp_path / "cache.sqlite3",
-        usage_database_path=tmp_path / "usage.sqlite3",
-        api_database_path=tmp_path / "api.sqlite3",
+        database_url=TEST_DATABASE_URL,
+        db_auto_create=True,
         api_require_key=False,
-        block_probe_db_path=tmp_path / "block_probe.sqlite3",
         egress_config_path=tmp_path / "egresses.yaml",
         fetch_backend="curl",
         admin_token="secret",
@@ -142,12 +144,12 @@ def test_admin_api_crud(tmp_path: Path) -> None:
 async def test_curl_fetcher_dynamic_egress_reload(tmp_path: Path) -> None:
     config_path = tmp_path / "egresses.yaml"
     store = ConfigStore(config_path)
-    usage = UsageStore(tmp_path / "usage.sqlite3")
+    db = Database(TEST_DATABASE_URL)
+    usage = UsageStore(db)
     settings = Settings(
         _env_file=None,
         egress_config_path=config_path,
-        database_path=tmp_path / "cache.sqlite3",
-        usage_database_path=tmp_path / "usage.sqlite3",
+        database_url=TEST_DATABASE_URL,
         min_request_gap_seconds=0,
     )
     fetcher = CurlFetcher(settings, config_store=store, usage=usage)
@@ -172,4 +174,4 @@ async def test_curl_fetcher_dynamic_egress_reload(tmp_path: Path) -> None:
     assert fetcher.get_egress("uae-1") is None
 
     await fetcher.close()
-    usage.close()
+    await db.dispose()

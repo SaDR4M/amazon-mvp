@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from app.admin.config_store import ConfigStore
 from app.config import Settings
@@ -86,7 +86,7 @@ class ExitState:
     tmp_dir: Path
     cookie_dir: Path
     state_store: UsageStore | None = None
-    on_event: Callable[[str, str, int | None], None] | None = None
+    on_event: Callable[[str, str, int | None], Awaitable[None]] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     next_allowed_at: float = 0.0
     last_request_at: float = 0.0
@@ -169,10 +169,10 @@ class ExitState:
         ):
             setattr(self, attribute, getattr(other, attribute))
 
-    def hydrate_state(self) -> None:
+    async def hydrate_state(self) -> None:
         if self.state_store is None:
             return
-        saved = self.state_store.load_exit_state(self.key)
+        saved = await self.state_store.load_exit_state(self.key)
         if saved is None:
             return
         self.cooldown_until = saved["cooldown_until"]
@@ -181,10 +181,10 @@ class ExitState:
         self.last_kind = saved["last_kind"]
         self.last_error = saved["last_error"]
 
-    def persist(self) -> None:
+    async def persist(self) -> None:
         if self.state_store is None:
             return
-        self.state_store.save_exit_state(
+        await self.state_store.save_exit_state(
             self.key,
             cooldown_until=self.cooldown_until,
             retired=self.retired,
@@ -209,25 +209,25 @@ class ExitState:
         self.last_latency_ms = int((time.perf_counter() - started) * 1000)
         self._schedule_next()
 
-    def _notify(self, port: EgressConfig, outcome: str) -> None:
+    async def _notify(self, port: EgressConfig, outcome: str) -> None:
         if self.on_event is None:
             return
         try:
-            self.on_event(port.name, outcome, self.last_latency_ms)
+            await self.on_event(port.name, outcome, self.last_latency_ms)
         except Exception:  # noqa: BLE001 - usage recording must not break fetching
             logger.exception("usage callback failed for exit=%s", self.key)
 
-    def _record_error(self, outcome: str, port: EgressConfig, message: str) -> None:
+    async def _record_error(self, outcome: str, port: EgressConfig, message: str) -> None:
         self.errors += 1
         self.consecutive_errors += 1
         self.last_error = message
-        self._notify(port, outcome)
+        await self._notify(port, outcome)
         if self.consecutive_errors >= ERROR_COOLDOWN_AFTER:
             self.cooldown_until = time.time() + ERROR_COOLDOWN
             self.consecutive_errors = 0
-            self.persist()
+            await self.persist()
 
-    def _on_block(self, kind: str, port: EgressConfig, status: int) -> None:
+    async def _on_block(self, kind: str, port: EgressConfig, status: int) -> None:
         self.blocks += 1
         self.consecutive_blocks += 1
         self.consecutive_errors = 0
@@ -237,8 +237,8 @@ class ExitState:
         if self.consecutive_blocks >= self.settings.block_retire_after:
             self.retired = True
             self.last_error += " (retired)"
-        self.persist()
-        self._notify(port, "blocked")
+        await self.persist()
+        await self._notify(port, "blocked")
         logger.warning(
             "exit=%s blocked kind=%s consecutive=%s cooldown_s=%s retired=%s",
             self.key,
@@ -359,11 +359,11 @@ class ExitState:
                 status, body = await self._curl(url, port)
             except UpstreamTimeoutError:
                 self._after_attempt(started)
-                self._record_error("timeout", port, "timeout")
+                await self._record_error("timeout", port, "timeout")
                 raise
             except UpstreamError as exc:
                 self._after_attempt(started)
-                self._record_error("error", port, str(exc)[:300])
+                await self._record_error("error", port, str(exc)[:300])
                 raise
 
             self._after_attempt(started)
@@ -376,26 +376,26 @@ class ExitState:
                 self.consecutive_blocks = 0
                 self.consecutive_errors = 0
                 self.last_error = None
-                self.persist()
-                self._notify(port, "success")
+                await self.persist()
+                await self._notify(port, "success")
                 logger.info(
                     "exit=%s port=%s ok ms=%s url=%s", self.key, port.name, self.last_latency_ms, url
                 )
                 return FetchResult(html=body, egress=port.name, elapsed_ms=self.last_latency_ms or 0)
 
             if kind == "not_found":
-                self._record_error("error", port, "not_found")
+                await self._record_error("error", port, "not_found")
                 raise ProductNotFoundError(f"Amazon returned 404 for {url}")
 
             if is_block(kind):
-                self._on_block(kind, port, status)
+                await self._on_block(kind, port, status)
                 raise BlockedError(
                     f"Amazon blocked exit {self.key} ({kind}); cooling down",
                     reason=kind,
                     retry_after=max(1, int(self.cooldown_until - time.time())),
                 )
 
-            self._record_error("error", port, f"{kind} status={status}")
+            await self._record_error("error", port, f"{kind} status={status}")
             raise UpstreamError(f"Unexpected {kind} (HTTP {status}) through {port.name}")
 
     def snapshot(self) -> dict[str, Any]:
@@ -459,7 +459,7 @@ class CurlFetcher:
         self._port_to_exit: dict[str, str] = {}
         self._load_exits()
 
-    def _load_exits(self) -> None:
+    def _load_exits(self) -> list[ExitState]:
         configs = self.config_store.load()
         if not configs:
             logger.warning("No proxies configured; using a direct connection (high block risk)")
@@ -482,6 +482,7 @@ class CurlFetcher:
         previous = self.exits
         exits: dict[str, ExitState] = {}
         port_to_exit: dict[str, str] = {}
+        new_exits: list[ExitState] = []
         for key, ports in groups.items():
             ip = key[3:] if key.startswith("ip:") else None
             geo = next((port.geo for port in ports if port.geo.upper() == "AE"), ports[0].geo)
@@ -501,11 +502,7 @@ class CurlFetcher:
             if key in previous:
                 exit_state.copy_state(previous[key])
             else:
-                exit_state.hydrate_state()
-                if self.usage is not None:
-                    exit_state.requests_today = sum(
-                        self.usage.today(port.name)["requests"] for port in ports
-                    )
+                new_exits.append(exit_state)
             exits[key] = exit_state
             for port in ports:
                 port_to_exit[port.name] = key
@@ -513,10 +510,38 @@ class CurlFetcher:
         self.exits = exits
         self._port_to_exit = port_to_exit
         self.ports = {port.name: port for port in configs}
+        return new_exits
 
-    def _record_usage(self, port_name: str, outcome: str, latency_ms: int | None) -> None:
+    async def _hydrate(self, exits: list[ExitState]) -> None:
+        for exit_state in exits:
+            await exit_state.hydrate_state()
+            if self.usage is not None:
+                totals = {
+                    "requests": 0,
+                    "successes": 0,
+                    "blocks": 0,
+                    "errors": 0,
+                    "last_latency_ms": None,
+                }
+                for port in exit_state.ports:
+                    today = await self.usage.today(port.name)
+                    for key in ("requests", "successes", "blocks", "errors"):
+                        totals[key] += int(today[key] or 0)
+                    if today["last_latency_ms"] is not None:
+                        totals["last_latency_ms"] = today["last_latency_ms"]
+                exit_state.requests_today = totals["requests"]
+                exit_state.successes = totals["successes"]
+                exit_state.blocks = totals["blocks"]
+                exit_state.errors = totals["errors"]
+                exit_state.last_latency_ms = totals["last_latency_ms"]
+
+    async def initialize(self) -> None:
+        """Hydrate persisted exit state and today's counters after construction."""
+        await self._hydrate(list(self.exits.values()))
+
+    async def _record_usage(self, port_name: str, outcome: str, latency_ms: int | None) -> None:
         if self.usage is not None:
-            self.usage.record(port_name, outcome, latency_ms)
+            await self.usage.record(port_name, outcome, latency_ms)
 
     def exit_for_port(self, name: str) -> ExitState | None:
         key = self._port_to_exit.get(name)
@@ -531,7 +556,7 @@ class CurlFetcher:
 
     async def reload(self) -> None:
         async with self._lock:
-            self._load_exits()
+            await self._hydrate(self._load_exits())
 
     async def discover_exit_ips(self, force: bool = False, concurrency: int = 10) -> dict[str, Any]:
         proxies = sorted(
@@ -551,7 +576,7 @@ class CurlFetcher:
                 return proxy, ip
 
         results = await asyncio.gather(*(one(proxy) for proxy in proxies))
-        self._load_exits()
+        await self._hydrate(self._load_exits())
         return {
             "checked": len(proxies),
             "found": sum(1 for _, ip in results if ip),
@@ -566,7 +591,7 @@ class CurlFetcher:
                 ip = await discover_exit_ip(config.proxy, self.settings.exit_discovery_url)
                 if ip:
                     self._discovered[config.proxy] = ip
-            self._load_exits()
+            await self._hydrate(self._load_exits())
 
     async def update_egress(self, name: str, patch: dict) -> None:
         async with self._lock:
@@ -575,12 +600,12 @@ class CurlFetcher:
                 ip = await discover_exit_ip(updated.proxy, self.settings.exit_discovery_url)
                 if ip:
                     self._discovered[updated.proxy] = ip
-            self._load_exits()
+            await self._hydrate(self._load_exits())
 
     async def remove_egress(self, name: str) -> None:
         async with self._lock:
             self.config_store.remove(name)
-            self._load_exits()
+            await self._hydrate(self._load_exits())
 
     async def reset_exit(self, key: str) -> None:
         exit_state = self.exits.get(key)
@@ -592,7 +617,7 @@ class CurlFetcher:
             exit_state.consecutive_errors = 0
             exit_state.cooldown_until = 0.0
             exit_state.cookie_path.unlink(missing_ok=True)
-            exit_state.persist()
+            await exit_state.persist()
 
     async def test_egress(self, name: str, url: str) -> dict[str, Any]:
         ref = self.get_egress(name)
@@ -700,7 +725,6 @@ class CurlFetcher:
             if exit_state is None:
                 continue
             exit_snap = exit_state.snapshot()
-            today = self.usage.today(name) if self.usage is not None else None
             result.append(
                 {
                     "name": name,
@@ -722,10 +746,10 @@ class CurlFetcher:
                     "last_latency_ms": exit_state.last_latency_ms,
                     "last_status": exit_state.last_status,
                     "last_error": exit_state.last_error,
-                    "today_requests": today["requests"] if today else exit_snap["requests_today"],
-                    "today_successes": today["successes"] if today else exit_snap["successes"],
-                    "today_blocks": today["blocks"] if today else exit_snap["blocks"],
-                    "today_errors": today["errors"] if today else exit_snap["errors"],
+                    "today_requests": exit_snap["requests_today"],
+                    "today_successes": exit_snap["successes"],
+                    "today_blocks": exit_snap["blocks"],
+                    "today_errors": exit_snap["errors"],
                 }
             )
         return result

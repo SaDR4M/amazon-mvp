@@ -23,6 +23,8 @@ served at `http://127.0.0.1:8000/architecture` when the API is running.
 cd /home/dante/Desktop/amazon-ae-mvp
 
 # The virtualenv is already installed in this workspace.
+./scripts/dev_postgres.sh start
+./scripts/dev_postgres.sh migrate
 cp -n config/egresses.example.yaml config/egresses.yaml
 
 # Check one proxy (each check sends a real Amazon request).
@@ -32,6 +34,19 @@ cp -n config/egresses.example.yaml config/egresses.yaml
 ./run.sh
 # or: .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
+
+The API uses PostgreSQL through async SQLAlchemy + `psycopg`. Set
+`DATABASE_URL` in `.env` (the example points at port 5432). The local
+development helper starts a project cluster on port 55432 and creates the
+`amazon_ae` and `amazon_ae_test` databases:
+
+```bash
+./scripts/dev_postgres.sh start
+./scripts/dev_postgres.sh migrate
+```
+
+Alembic is the schema source of truth. `DB_AUTO_CREATE=true` is convenient for
+local development; for production run `alembic upgrade head` explicitly.
 
 The example proxy config points at v2rayN's local SOCKS port:
 
@@ -193,8 +208,8 @@ until the block clears:
   --yes
 ```
 
-It writes raw attempts and a summary to `data/block_probe.sqlite3` and
-`data/block_probe/<run-id>.json`, and the results appear in the **Block lab**
+It writes raw attempts and a summary to PostgreSQL (`block_probe_runs` and
+`block_probe_attempts`) and `data/block_probe/<run-id>.json`, and the results appear in the **Block lab**
 section of the Next.js admin (`:3000`). It does not update the service's own cooldown or usage
 counters — it is a separate experiment. Full methodology:
 [`docs/BLOCK_TEST.md`](docs/BLOCK_TEST.md).
@@ -226,10 +241,19 @@ Regenerate the offline schema after changing endpoints:
 ### Resolve a product/variant URL
 
 ```bash
+# Get an access token first (see Authentication below).
+ACCESS=$(curl -s -X POST http://127.0.0.1:8000/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"email":"user@example.com","password":"your-password"}' | jq -r .access_token)
+
 curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
+  -H "Authorization: Bearer $ACCESS" \
   -H 'content-type: application/json' \
   -d '{"url":"https://www.amazon.ae/dp/B0CNT61VMZ"}' | jq
 ```
+
+Every `/v1` route requires that `Authorization: Bearer <access_token>` header.
+`/healthz`, `/docs`, and `/` are public.
 
 Response: `200` with the product, or `202` with a job ID if the fetch is still
 running (cold/blocked proxy, or `wait_ms` elapsed).
@@ -352,11 +376,25 @@ curl -s -X POST http://127.0.0.1:8000/auth/token \
   -d '{"email":"user@example.com","password":"your-password"}'
 ```
 
-Use the access token on every `/v1` request:
+Use the **access token** on every `/v1` request:
 
 ```http
 Authorization: Bearer <access_token>
 ```
+
+Do not use the `refresh_token` for `/v1` calls, and do not paste a JWT into the
+legacy `X-API-Key` header.
+
+#### Authorizing in Swagger UI
+
+Open `http://127.0.0.1:8000/docs`, click **Authorize**, and choose
+**HTTPBearer** for a JWT. Paste only the `access_token` value; Swagger adds the
+`Bearer ` prefix. **LegacyApiKey** (`X-API-Key`) is only for legacy `amz_...`
+keys, not JWTs. If you use the per-operation `authorization` header field
+instead, enter the full value: `Bearer <access_token>`.
+
+If a `/v1` call returns `401 Token expired`, refresh the token or sign in again.
+A refresh token is only valid at `POST /auth/refresh`.
 
 Refresh before or after the 15-minute access token expires:
 
@@ -412,6 +450,8 @@ tokens are preferred; legacy per-client API keys remain available while
 `LEGACY_API_KEYS_ENABLED=true`.
 
 - Send `Authorization: Bearer <JWT>`.
+- In Swagger UI, use **HTTPBearer** for JWTs; **LegacyApiKey** is only for
+  `amz_...` keys.
 - Create users and inspect active tokens in the Next.js admin under
   **Users & tokens**.
 - Each user has a daily quota; usage and recent requests are tracked per
@@ -463,14 +503,20 @@ global `API_KEY` env var is also still accepted.
 - **Unverified exits:** if exit-IP discovery fails, that proxy is skipped by
   default (`ALLOW_UNVERIFIED_EXITS=false`) so dead ports do not add latency.
 - **Not implemented:** short links (`amzn.to`), other marketplaces, background
-  variant enrichment, distributed job persistence. The MVP is in-memory jobs +
-  SQLite cache.
+  variant enrichment, distributed job persistence. Jobs are still in-memory;
+  they move to Celery + RabbitMQ in Phase 2C. Products and usage are stored in
+  PostgreSQL.
 
 ## Tests
 
 ```bash
 .venv/bin/pytest -q
 ```
+
+Tests use the PostgreSQL database at `TEST_DATABASE_URL` (default
+`postgresql+psycopg://amazon_ae:amazon_ae@127.0.0.1:55432/amazon_ae_test`) and
+reset the schema between runs. Start the local cluster first with
+`./scripts/dev_postgres.sh start`.
 
 The parser tests use a real Amazon.ae HTML fixture captured for ASIN
 `B0CNT61VMZ`, plus an Amazon block-page fixture.
@@ -484,6 +530,10 @@ app/
   models.py            API/domain models
   errors.py            error taxonomy
   egress_config.py     validated egress config model
+  db/
+    engine.py          async psycopg engine + session factory
+    models.py          SQLAlchemy ORM schema
+  alembic/             migrations
   admin/
     config_store.py    atomic YAML read/write + backup + 0600
     routes.py          /admin API
@@ -498,11 +548,14 @@ app/
   services/auth_store.py users, token families, access-token blacklist
   services/api_store.py clients, keys, event tracking
   services/            cache, jobs, product service, stats, usage, block-probe reader
+  services/cache.py    PostgreSQL product JSONB cache
+  services/usage.py    egress counters + persisted exit state
 ../amazon-ae-admin/    Next.js admin console (separate repo)
 config/egresses.example.yaml
 config/singbox/       generated sing-box config (gitignored, 0600)
 scripts/check_egress.py
 scripts/block_probe.py
+scripts/dev_postgres.sh
 scripts/import_singbox.py
 tests/fixtures/        real product page + block page
 ```

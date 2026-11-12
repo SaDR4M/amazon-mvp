@@ -37,7 +37,7 @@ For a no-release threshold test:
 
 Results:
 
-- SQLite: `data/block_probe.sqlite3`
+- PostgreSQL: `block_probe_runs` and `block_probe_attempts` tables
 - JSON: `data/block_probe/<run-id>.json` and `latest.json`
 - UI: **Block lab** section on `http://127.0.0.1:3000`
 

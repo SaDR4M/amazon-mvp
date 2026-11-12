@@ -1,70 +1,56 @@
 from __future__ import annotations
 
-import json
-import sqlite3
-import threading
-import time
-from pathlib import Path
+from datetime import timedelta
 from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from app.db.converters import utcnow
+from app.db.engine import Database
+from app.db.models import Product
 
 
 class ProductCache:
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._connection = sqlite3.connect(self.path, check_same_thread=False)
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS products (
-                asin TEXT NOT NULL,
-                marketplace TEXT NOT NULL,
-                data TEXT NOT NULL,
-                fetched_at REAL NOT NULL,
-                PRIMARY KEY (asin, marketplace)
-            )
-            """
-        )
-        self._connection.commit()
+    """Product payload cache stored in PostgreSQL as JSONB."""
 
-    def get(self, asin: str, marketplace: str, ttl_seconds: int) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT data, fetched_at FROM products WHERE asin = ? AND marketplace = ?",
-                (asin, marketplace),
-            ).fetchone()
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def get(self, asin: str, marketplace: str, ttl_seconds: int) -> dict[str, Any] | None:
+        async with self.db.session() as session:
+            row = await session.get(Product, (marketplace, asin))
         if row is None:
             return None
-        data, fetched_at = row
-        if ttl_seconds >= 0 and time.time() - fetched_at > ttl_seconds:
-            return None
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            return None
-        return parsed if isinstance(parsed, dict) else None
+        fetched_at = row.fetched_at
+        if fetched_at.tzinfo is None:
+            from datetime import timezone
 
-    def put(self, asin: str, marketplace: str, data: dict[str, Any]) -> None:
-        payload = json.dumps(data, ensure_ascii=False, default=str)
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO products (asin, marketplace, data, fetched_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(asin, marketplace) DO UPDATE SET
-                    data = excluded.data,
-                    fetched_at = excluded.fetched_at
-                """,
-                (asin, marketplace, payload, time.time()),
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+        if ttl_seconds >= 0 and utcnow() - fetched_at > timedelta(seconds=ttl_seconds):
+            return None
+        data = row.data
+        return data if isinstance(data, dict) else None
+
+    async def put(self, asin: str, marketplace: str, data: dict[str, Any]) -> None:
+        now = utcnow()
+        async with self.db.session() as session:
+            statement = pg_insert(Product).values(
+                marketplace=marketplace,
+                asin=asin,
+                data=data,
+                fetched_at=now,
             )
-            self._connection.commit()
+            statement = statement.on_conflict_do_update(
+                index_elements=[Product.marketplace, Product.asin],
+                set_={"data": statement.excluded.data, "fetched_at": statement.excluded.fetched_at},
+            )
+            await session.execute(statement)
+            await session.commit()
 
-    def count(self) -> int:
-        with self._lock:
-            row = self._connection.execute("SELECT COUNT(*) FROM products").fetchone()
-        return int(row[0]) if row else 0
+    async def count(self) -> int:
+        async with self.db.session() as session:
+            return int(await session.scalar(select(func.count()).select_from(Product)) or 0)
 
-    def close(self) -> None:
-        with self._lock:
-            self._connection.close()
+    async def close(self) -> None:
+        return None

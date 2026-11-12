@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
@@ -64,21 +64,33 @@ def _settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+def _as_datetime(value: str | datetime | None) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if value:
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc)
+
+
 @router.post("/login", summary="Browser login (refresh token in HttpOnly cookie)")
 async def login(payload: LoginRequest, request: Request, response: Response):
     settings = _settings(request)
     store = _store(request)
-    user = store.verify_password(payload.email, payload.password)
+    user = await store.verify_password(payload.email, payload.password)
     if user is None or not user["active"]:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    pair = issue_pair(
+    pair = await issue_pair(
         settings=settings,
         store=store,
         user=user,
         user_agent=_user_agent(request),
         ip=_client_ip(request),
     )
-    store.mark_login(user["id"])
+    await store.mark_login(user["id"])
     _set_refresh_cookie(response, pair.refresh_token, settings)
     return _login_payload(user, pair.access_token, settings.access_token_minutes * 60)
 
@@ -87,17 +99,17 @@ async def login(payload: LoginRequest, request: Request, response: Response):
 async def token_login(payload: LoginRequest, request: Request):
     settings = _settings(request)
     store = _store(request)
-    user = store.verify_password(payload.email, payload.password)
+    user = await store.verify_password(payload.email, payload.password)
     if user is None or not user["active"]:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    pair = issue_pair(
+    pair = await issue_pair(
         settings=settings,
         store=store,
         user=user,
         user_agent=_user_agent(request),
         ip=_client_ip(request),
     )
-    store.mark_login(user["id"])
+    await store.mark_login(user["id"])
     return _login_payload(
         user,
         pair.access_token,
@@ -120,7 +132,7 @@ async def refresh(
     if not token:
         raise HTTPException(status_code=401, detail="Missing refresh token")
     try:
-        pair, user = rotate_refresh(
+        pair, user = await rotate_refresh(
             token=token,
             settings=settings,
             store=store,
@@ -145,11 +157,11 @@ async def logout(
     token = extract_bearer(authorization)
     if token:
         try:
-            _user, claims = verify_access(token, settings, store)
+            _user, claims = await verify_access(token, settings, store)
             jti = str(claims.get("jti"))
-            exp = float(claims.get("exp") or 0)
-            store.blacklist_access(jti, str(claims.get("sub")), exp, "logout")
-            store.revoke_token(jti)
+            exp = datetime.fromtimestamp(float(claims.get("exp") or 0), tz=timezone.utc)
+            await store.blacklist_access(jti, str(claims.get("sub")), exp, "logout")
+            await store.revoke_token(jti)
         except TokenError:
             pass
 
@@ -159,9 +171,9 @@ async def logout(
     if refresh_token:
         try:
             claim = decode_token(refresh_token, settings, "refresh")
-            record = store.get_token(str(claim.get("jti")))
+            record = await store.get_token(str(claim.get("jti")))
             if record:
-                store.revoke_family(record["family_id"])
+                await store.revoke_family(record["family_id"])
         except TokenError:
             pass
 
@@ -178,15 +190,13 @@ async def logout_all(
 ):
     store = _store(request)
     user = principal["user"]
-    active = store.list_tokens(user["id"], active_only=True)
+    active = await store.list_tokens(user["id"], active_only=True)
     for token in active:
         if token["token_type"] == "access":
-            try:
-                exp = datetime.fromisoformat(token["expires_at"]).timestamp()
-            except Exception:
-                exp = 0
-            store.blacklist_access(token["jti"], user["id"], exp, "logout_all")
-    store.revoke_user_tokens(user["id"])
+            await store.blacklist_access(
+                token["jti"], user["id"], _as_datetime(token["expires_at"]), "logout_all"
+            )
+    await store.revoke_user_tokens(user["id"])
     _clear_refresh_cookie(response, _settings(request))
     response.status_code = 204
     return response
@@ -208,7 +218,7 @@ async def my_tokens(
     request: Request,
     principal: dict = Depends(require_access_user),
 ):
-    return {"tokens": _store(request).list_tokens(principal["user"]["id"])}
+    return {"tokens": await _store(request).list_tokens(principal["user"]["id"])}
 
 
 @router.post("/tokens/{jti}/revoke", summary="Revoke one of the current user's tokens")
@@ -218,14 +228,12 @@ async def revoke_my_token(
     principal: dict = Depends(require_access_user),
 ):
     store = _store(request)
-    record = store.get_token(jti)
+    record = await store.get_token(jti)
     if record is None or record["user_id"] != principal["user"]["id"]:
         raise HTTPException(status_code=404, detail="Token not found")
     if record["token_type"] == "access":
-        try:
-            exp = datetime.fromisoformat(record["expires_at"]).timestamp()
-        except Exception:
-            exp = 0
-        store.blacklist_access(jti, record["user_id"], exp, "user_revoke")
-    store.revoke_token(jti)
+        await store.blacklist_access(
+            jti, record["user_id"], _as_datetime(record["expires_at"]), "user_revoke"
+        )
+    await store.revoke_token(jti)
     return {"revoked": jti}

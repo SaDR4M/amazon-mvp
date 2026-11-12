@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import secrets
 
-from fastapi import Header, HTTPException, Request, Security
-from fastapi.security import APIKeyHeader
+from fastapi import HTTPException, Request, Security
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials
 
-from app.auth_deps import extract_bearer
+from app.auth_deps import credentials_token, http_bearer
 from app.jwt_service import TokenError, verify_access
 
 api_key_header = APIKeyHeader(
     name="X-API-Key",
     auto_error=False,
-    description="Legacy per-client API key. JWT access tokens are preferred.",
+    scheme_name="LegacyApiKey",
+    description="Legacy per-client API key (`amz_...`). JWT access tokens are preferred.",
 )
 
 ACCOUNT_PATHS = {"/v1/me", "/v1/usage", "/v1/usage/series", "/v1/history"}
@@ -19,25 +20,25 @@ ACCOUNT_PATHS = {"/v1/me", "/v1/usage", "/v1/usage/series", "/v1/history"}
 
 async def require_api_client(
     request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(http_bearer),
     x_api_key: str | None = Security(api_key_header),
-    authorization: str | None = Header(default=None),
 ) -> dict:
     settings = request.app.state.settings
     api_store = request.app.state.api_store
     auth_store = request.app.state.auth_store
-    bearer = extract_bearer(authorization)
+    bearer = credentials_token(credentials)
 
     # JWT access token path. A JWT has two dots; legacy keys are prefixed amz_.
     if bearer and bearer.count(".") == 2 and not bearer.startswith("amz_"):
         try:
-            user, payload = verify_access(bearer, settings, auth_store)
+            user, payload = await verify_access(bearer, settings, auth_store)
         except TokenError as exc:
             raise HTTPException(
                 status_code=401,
                 detail=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
-        used = api_store.count_events_today_user(user["id"])
+        used = await api_store.count_events_today_user(user["id"])
         if request.url.path not in ACCOUNT_PATHS and used >= int(user["daily_quota"]):
             raise HTTPException(
                 status_code=429,
@@ -80,14 +81,14 @@ async def require_api_client(
             request.state.api_client = principal
             return principal
 
-        record = api_store.authenticate(key)
+        record = await api_store.authenticate(key)
         if record is None:
             raise HTTPException(
                 status_code=401,
                 detail="Invalid, revoked, or inactive API key",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        used = api_store.count_events_today(record["client_id"])
+        used = await api_store.count_events_today(record["client_id"])
         if request.url.path not in ACCOUNT_PATHS and used >= int(record["daily_quota"]):
             raise HTTPException(
                 status_code=429,
@@ -120,8 +121,12 @@ async def require_api_client(
         request.state.api_client = principal
         return principal
 
+    if request.headers.get("authorization"):
+        detail = "Authorization header must use the Bearer scheme: Authorization: Bearer <access_token>"
+    else:
+        detail = "Missing access token. Send Authorization: Bearer <JWT> or a legacy API key."
     raise HTTPException(
         status_code=401,
-        detail="Missing access token. Send Authorization: Bearer <JWT> or a legacy API key.",
+        detail=detail,
         headers={"WWW-Authenticate": "Bearer"},
     )

@@ -2,132 +2,52 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-import sqlite3
-import threading
-import time
 import uuid
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import case, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-def _iso(timestamp: float | None) -> str | None:
-    if not timestamp:
-        return None
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+from app.db.converters import as_date, as_iso, utcnow
+from app.db.engine import Database
+from app.db.models import ApiClient, ApiEvent, ApiKey, ApiUsageDaily, User
+
+HOUR_FORMAT = "%Y-%m-%dT%H:00:00Z"
 
 
 def _key_hash(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _start_of_today() -> float:
-    now = datetime.now(timezone.utc)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start.timestamp()
+def _start_of_today() -> date:
+    return utcnow().date()
 
 
-def _start_of_window(days: int) -> float:
-    now = datetime.now(timezone.utc)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=max(0, days - 1))
-    return start.timestamp()
+def _start_of_window(days: int) -> date:
+    return _start_of_today() - timedelta(days=max(0, days - 1))
+
+
+def _month_start() -> datetime:
+    now = utcnow()
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _shift_month(value: datetime, months: int) -> datetime:
+    year = value.year + (value.month - 1 + months) // 12
+    month = (value.month - 1 + months) % 12 + 1
+    return value.replace(year=year, month=month)
 
 
 class ApiStore:
-    """Clients, API keys and per-request usage events."""
+    """Clients, API keys, request events and daily usage rollups."""
 
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._connection = sqlite3.connect(self.path, check_same_thread=False)
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS api_clients (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                email TEXT,
-                notes TEXT,
-                active INTEGER NOT NULL DEFAULT 1,
-                daily_quota INTEGER NOT NULL DEFAULT 1000,
-                created_at REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS api_keys (
-                id TEXT PRIMARY KEY,
-                client_id TEXT NOT NULL,
-                key_hash TEXT NOT NULL UNIQUE,
-                key_prefix TEXT NOT NULL,
-                label TEXT,
-                created_at REAL NOT NULL,
-                last_used_at REAL,
-                revoked_at REAL
-            );
-            CREATE TABLE IF NOT EXISTS api_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                client_id TEXT,
-                user_id TEXT,
-                key_id TEXT,
-                ts REAL NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                status INTEGER NOT NULL,
-                latency_ms INTEGER NOT NULL,
-                asin TEXT,
-                cache_hit INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_api_events_client_ts
-                ON api_events(client_id, ts);
-            CREATE INDEX IF NOT EXISTS idx_api_events_ts ON api_events(ts);
-            """
-        )
-        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(api_events)")}
-        if "client_id" in columns:
-            client_info = next(
-                row for row in self._connection.execute("PRAGMA table_info(api_events)")
-                if row[1] == "client_id"
-            )
-            if client_info[3]:  # NOT NULL on legacy databases; JWT events have no client_id.
-                self._connection.executescript(
-                    """
-                    ALTER TABLE api_events RENAME TO api_events_old;
-                    CREATE TABLE api_events (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        client_id TEXT,
-                        user_id TEXT,
-                        key_id TEXT,
-                        ts REAL NOT NULL,
-                        method TEXT NOT NULL,
-                        path TEXT NOT NULL,
-                        status INTEGER NOT NULL,
-                        latency_ms INTEGER NOT NULL,
-                        asin TEXT,
-                        cache_hit INTEGER NOT NULL DEFAULT 0
-                    );
-                    INSERT INTO api_events
-                        (id, client_id, user_id, key_id, ts, method, path, status,
-                         latency_ms, asin, cache_hit)
-                    SELECT id, client_id, NULL, key_id, ts, method, path, status,
-                           latency_ms, asin, cache_hit
-                    FROM api_events_old;
-                    DROP TABLE api_events_old;
-                    """
-                )
-                columns = {row[1] for row in self._connection.execute("PRAGMA table_info(api_events)")}
-        if "user_id" not in columns:
-            self._connection.execute("ALTER TABLE api_events ADD COLUMN user_id TEXT")
-        self._connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_api_events_client_ts ON api_events(client_id, ts)"
-        )
-        self._connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_api_events_user_ts ON api_events(user_id, ts)"
-        )
-        self._connection.execute("CREATE INDEX IF NOT EXISTS idx_api_events_ts ON api_events(ts)")
-        self._connection.commit()
+    def __init__(self, db: Database) -> None:
+        self.db = db
 
     # ---------- clients ----------
 
-    def create_client(
+    async def create_client(
         self,
         name: str,
         email: str | None = None,
@@ -135,181 +55,228 @@ class ApiStore:
         daily_quota: int = 1000,
     ) -> dict[str, Any]:
         client_id = "cli_" + uuid.uuid4().hex
-        created = time.time()
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO api_clients (id, name, email, notes, active, daily_quota, created_at)
-                VALUES (?, ?, ?, ?, 1, ?, ?)
-                """,
-                (client_id, name.strip(), (email or "").strip() or None, (notes or "").strip() or None, daily_quota, created),
+        async with self.db.session() as session:
+            session.add(
+                ApiClient(
+                    id=client_id,
+                    name=name.strip(),
+                    email=(email or "").strip() or None,
+                    notes=(notes or "").strip() or None,
+                    active=True,
+                    daily_quota=daily_quota,
+                    created_at=utcnow(),
+                )
             )
-            self._connection.commit()
-        return self.get_client(client_id) or {}
+            await session.commit()
+        return await self.get_client(client_id) or {}
 
-    def get_client(self, client_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT id, name, email, notes, active, daily_quota, created_at FROM api_clients WHERE id = ?",
-                (client_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        return self._client_view(row)
+    async def ensure_client(
+        self, client_id: str, name: str, daily_quota: int = 1000
+    ) -> None:
+        async with self.db.session() as session:
+            statement = pg_insert(ApiClient).values(
+                id=client_id,
+                name=name,
+                active=True,
+                daily_quota=daily_quota,
+                created_at=utcnow(),
+            )
+            await session.execute(statement.on_conflict_do_nothing(index_elements=[ApiClient.id]))
+            await session.commit()
 
-    def list_clients(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._connection.execute(
-                "SELECT id, name, email, notes, active, daily_quota, created_at FROM api_clients ORDER BY created_at DESC"
-            ).fetchall()
-        return [self._client_view(row) for row in rows]
+    async def get_client(self, client_id: str) -> dict[str, Any] | None:
+        async with self.db.session() as session:
+            client = await session.get(ApiClient, client_id)
+            if client is None:
+                return None
+            keys = await self._list_keys(session, client_id)
+            usage = await self._usage_summaries_bulk(
+                session, "client", [client_id], 7, today_days=1
+            )
+            return self._client_view(client, keys, usage.get(client_id, {}))
 
-    def update_client(self, client_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+    async def list_clients(self) -> list[dict[str, Any]]:
+        async with self.db.session() as session:
+            clients = (
+                await session.scalars(select(ApiClient).order_by(ApiClient.created_at.desc()))
+            ).all()
+            if not clients:
+                return []
+            client_ids = [client.id for client in clients]
+            keys_by_client = await self._list_keys_bulk(session, client_ids)
+            usage = await self._usage_summaries_bulk(
+                session, "client", client_ids, 7, today_days=1
+            )
+            return [
+                self._client_view(
+                    client,
+                    keys_by_client.get(client.id, []),
+                    usage.get(client.id, {}),
+                )
+                for client in clients
+            ]
+
+    async def update_client(self, client_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {"name", "email", "notes", "active", "daily_quota"}
-        fields = {key: value for key, value in patch.items() if key in allowed}
-        if not fields:
-            return self.get_client(client_id)
-        if "name" in fields:
-            fields["name"] = str(fields["name"]).strip()
-        if "active" in fields:
-            fields["active"] = 1 if fields["active"] else 0
-        if "daily_quota" in fields:
-            fields["daily_quota"] = max(1, int(fields["daily_quota"]))
-        columns = ", ".join(f"{key} = ?" for key in fields)
-        with self._lock:
-            self._connection.execute(
-                f"UPDATE api_clients SET {columns} WHERE id = ?",
-                (*fields.values(), client_id),
+        values = {key: value for key, value in patch.items() if key in allowed}
+        if not values:
+            return await self.get_client(client_id)
+        if "name" in values:
+            values["name"] = str(values["name"]).strip()
+        if "email" in values:
+            values["email"] = (str(values["email"]).strip() or None) if values["email"] else None
+        if "notes" in values:
+            values["notes"] = (str(values["notes"]).strip() or None) if values["notes"] else None
+        if "daily_quota" in values:
+            values["daily_quota"] = max(1, int(values["daily_quota"]))
+        async with self.db.session() as session:
+            result = await session.execute(
+                update(ApiClient).where(ApiClient.id == client_id).values(**values)
             )
-            self._connection.commit()
-        return self.get_client(client_id)
+            if result.rowcount == 0:
+                await session.rollback()
+                return None
+            await session.commit()
+        return await self.get_client(client_id)
 
-    def _client_view(self, row: tuple) -> dict[str, Any]:
-        client_id, name, email, notes, active, quota, created = row
-        keys = self.list_keys(client_id)
+    def _client_view(
+        self,
+        client: ApiClient,
+        keys: list[dict[str, Any]],
+        usage: dict[str, Any],
+    ) -> dict[str, Any]:
+        today = usage.get("today", self._empty_summary(1))
+        seven = usage.get("seven", self._empty_summary(7))
+        last_used = max((key["last_used_at"] or "" for key in keys), default="") or None
         return {
-            "id": client_id,
-            "name": name,
-            "email": email,
-            "notes": notes,
-            "active": bool(active),
-            "daily_quota": int(quota),
-            "created_at": _iso(created),
+            "id": client.id,
+            "name": client.name,
+            "email": client.email,
+            "notes": client.notes,
+            "active": bool(client.active),
+            "daily_quota": int(client.daily_quota),
+            "created_at": as_iso(client.created_at),
             "keys": keys,
             "key_count": len(keys),
             "active_keys": sum(1 for key in keys if key["active"]),
-            "usage_today": self.usage_summary(client_id, 1),
-            "usage_7d": self.usage_summary(client_id, 7),
-            "last_used_at": max((key["last_used_at"] or "" for key in keys), default="") or None,
+            "usage_today": today,
+            "usage_7d": seven,
+            "last_used_at": last_used,
         }
 
     # ---------- keys ----------
 
-    def create_key(self, client_id: str, label: str | None = None) -> dict[str, Any]:
-        if self.get_client(client_id) is None:
-            raise KeyError(client_id)
+    async def create_key(self, client_id: str, label: str | None = None) -> dict[str, Any]:
         raw = "amz_" + secrets.token_urlsafe(32)
         key_id = "key_" + uuid.uuid4().hex
         prefix = raw[:12]
-        created = time.time()
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO api_keys (id, client_id, key_hash, key_prefix, label, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (key_id, client_id, _key_hash(raw), prefix, (label or "").strip() or None, created),
+        created = utcnow()
+        async with self.db.session() as session:
+            client = await session.get(ApiClient, client_id)
+            if client is None:
+                raise KeyError(client_id)
+            session.add(
+                ApiKey(
+                    id=key_id,
+                    client_id=client_id,
+                    key_hash=_key_hash(raw),
+                    key_prefix=prefix,
+                    label=(label or "").strip() or None,
+                    created_at=created,
+                )
             )
-            self._connection.commit()
+            await session.commit()
         return {
             "id": key_id,
             "client_id": client_id,
             "prefix": prefix,
             "label": label,
-            "created_at": _iso(created),
+            "created_at": as_iso(created),
             "last_used_at": None,
             "revoked_at": None,
             "active": True,
             "key": raw,
         }
 
-    def list_keys(self, client_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._connection.execute(
-                """
-                SELECT id, key_prefix, label, created_at, last_used_at, revoked_at
-                FROM api_keys WHERE client_id = ? ORDER BY created_at DESC
-                """,
-                (client_id,),
-            ).fetchall()
-        return [
-            {
-                "id": row[0],
-                "prefix": row[1],
-                "label": row[2],
-                "created_at": _iso(row[3]),
-                "last_used_at": _iso(row[4]),
-                "revoked_at": _iso(row[5]),
-                "active": row[5] is None,
-            }
-            for row in rows
-        ]
+    async def list_keys(self, client_id: str) -> list[dict[str, Any]]:
+        async with self.db.session() as session:
+            return await self._list_keys(session, client_id)
 
-    def revoke_key(self, key_id: str) -> bool:
-        with self._lock:
-            cursor = self._connection.execute(
-                "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-                (time.time(), key_id),
+    async def _list_keys(self, session, client_id: str) -> list[dict[str, Any]]:
+        keys = (
+            await session.scalars(
+                select(ApiKey)
+                .where(ApiKey.client_id == client_id)
+                .order_by(ApiKey.created_at.desc())
             )
-            self._connection.commit()
-            return cursor.rowcount > 0
+        ).all()
+        return [self._key_view(key) for key in keys]
 
-    def authenticate(self, key: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT k.id, k.client_id, k.key_prefix, k.label, c.name, c.daily_quota
-                FROM api_keys k
-                JOIN api_clients c ON c.id = k.client_id
-                WHERE k.key_hash = ? AND k.revoked_at IS NULL AND c.active = 1
-                """,
-                (_key_hash(key),),
-            ).fetchone()
-            if row is None:
-                return None
-            self._connection.execute(
-                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
-                (time.time(), row[0]),
+    async def _list_keys_bulk(self, session, client_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        keys = (
+            await session.scalars(
+                select(ApiKey)
+                .where(ApiKey.client_id.in_(client_ids))
+                .order_by(ApiKey.created_at.desc())
             )
-            self._connection.commit()
+        ).all()
+        grouped: dict[str, list[dict[str, Any]]] = {client_id: [] for client_id in client_ids}
+        for key in keys:
+            grouped.setdefault(key.client_id, []).append(self._key_view(key))
+        return grouped
+
+    def _key_view(self, key: ApiKey) -> dict[str, Any]:
         return {
-            "client_id": row[1],
-            "key_id": row[0],
-            "key_prefix": row[2],
-            "key_label": row[3],
-            "name": row[4],
-            "daily_quota": int(row[5]),
+            "id": key.id,
+            "prefix": key.key_prefix,
+            "label": key.label,
+            "created_at": as_iso(key.created_at),
+            "last_used_at": as_iso(key.last_used_at),
+            "revoked_at": as_iso(key.revoked_at),
+            "active": key.revoked_at is None,
         }
+
+    async def revoke_key(self, key_id: str) -> bool:
+        async with self.db.session() as session:
+            result = await session.execute(
+                update(ApiKey)
+                .where(ApiKey.id == key_id, ApiKey.revoked_at.is_(None))
+                .values(revoked_at=utcnow())
+            )
+            await session.commit()
+            return result.rowcount > 0
+
+    async def authenticate(self, key: str) -> dict[str, Any] | None:
+        async with self.db.session() as session:
+            row = await session.execute(
+                select(ApiKey, ApiClient)
+                .join(ApiClient, ApiClient.id == ApiKey.client_id)
+                .where(
+                    ApiKey.key_hash == _key_hash(key),
+                    ApiKey.revoked_at.is_(None),
+                    ApiClient.active.is_(True),
+                )
+            )
+            found = row.first()
+            if found is None:
+                return None
+            api_key, client = found
+            await session.execute(
+                update(ApiKey).where(ApiKey.id == api_key.id).values(last_used_at=utcnow())
+            )
+            await session.commit()
+            return {
+                "client_id": client.id,
+                "key_id": api_key.id,
+                "key_prefix": api_key.key_prefix,
+                "key_label": api_key.label,
+                "name": client.name,
+                "daily_quota": int(client.daily_quota),
+            }
 
     # ---------- usage ----------
 
-    def count_events_today(self, client_id: str) -> int:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT COUNT(*) FROM api_events WHERE client_id = ? AND ts >= ?",
-                (client_id, _start_of_today()),
-            ).fetchone()
-        return int(row[0]) if row else 0
-
-    def count_events_today_user(self, user_id: str) -> int:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT COUNT(*) FROM api_events WHERE user_id = ? AND ts >= ?",
-                (user_id, _start_of_today()),
-            ).fetchone()
-        return int(row[0]) if row else 0
-
-    def record_event(
+    async def record_event(
         self,
         *,
         client_id: str | None = None,
@@ -322,87 +289,267 @@ class ApiStore:
         asin: str | None,
         cache_hit: bool,
     ) -> None:
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO api_events
-                    (client_id, user_id, key_id, ts, method, path, status, latency_ms, asin, cache_hit)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    client_id,
-                    user_id,
-                    key_id,
-                    time.time(),
-                    method,
-                    path,
-                    status,
-                    latency_ms,
-                    asin,
-                    1 if cache_hit else 0,
-                ),
+        ts = utcnow()
+        day = as_date(ts)
+        success = status < 400
+        async with self.db.session() as session:
+            session.add(
+                ApiEvent(
+                    client_id=client_id,
+                    user_id=user_id,
+                    key_id=key_id,
+                    ts=ts,
+                    method=method,
+                    path=path,
+                    status=status,
+                    latency_ms=latency_ms,
+                    asin=asin,
+                    cache_hit=cache_hit,
+                )
             )
-            self._connection.commit()
+            for subject_type, subject_id in (("user", user_id), ("client", client_id)):
+                if not subject_id:
+                    continue
+                statement = pg_insert(ApiUsageDaily).values(
+                    subject_type=subject_type,
+                    subject_id=subject_id,
+                    day=day,
+                    requests=1,
+                    successes=1 if success else 0,
+                    errors=0 if success else 1,
+                    cache_hits=1 if cache_hit else 0,
+                    last_request_at=ts,
+                )
+                statement = statement.on_conflict_do_update(
+                    index_elements=[
+                        ApiUsageDaily.subject_type,
+                        ApiUsageDaily.subject_id,
+                        ApiUsageDaily.day,
+                    ],
+                    set_={
+                        "requests": ApiUsageDaily.requests + 1,
+                        "successes": ApiUsageDaily.successes + (1 if success else 0),
+                        "errors": ApiUsageDaily.errors + (0 if success else 1),
+                        "cache_hits": ApiUsageDaily.cache_hits + (1 if cache_hit else 0),
+                        "last_request_at": ts,
+                    },
+                )
+                await session.execute(statement)
+            await session.commit()
 
-    def usage_summary(self, client_id: str, days: int = 7) -> dict[str, Any]:
+    async def count_events_today(self, client_id: str) -> int:
+        return await self._count_today("client", client_id)
+
+    async def count_events_today_user(self, user_id: str) -> int:
+        return await self._count_today("user", user_id)
+
+    async def _count_today(self, subject_type: str, subject_id: str) -> int:
+        async with self.db.session() as session:
+            value = await session.scalar(
+                select(ApiUsageDaily.requests).where(
+                    ApiUsageDaily.subject_type == subject_type,
+                    ApiUsageDaily.subject_id == subject_id,
+                    ApiUsageDaily.day == _start_of_today(),
+                )
+            )
+            return int(value or 0)
+
+    async def usage_summary(self, client_id: str, days: int = 7) -> dict[str, Any]:
+        return await self._usage_summary("client", client_id, days)
+
+    async def usage_summary_user(self, user_id: str, days: int = 7) -> dict[str, Any]:
+        return await self._usage_summary("user", user_id, days)
+
+    async def _usage_summary(self, subject_type: str, subject_id: str, days: int) -> dict[str, Any]:
         days = max(1, min(int(days), 90))
-        start = _start_of_window(days)
-        with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT COUNT(*),
-                       SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
-                       SUM(cache_hit),
-                       MAX(ts)
-                FROM api_events WHERE client_id = ? AND ts >= ?
-                """,
-                (client_id, start),
-            ).fetchone()
-        requests = int(row[0] or 0)
-        successes = int(row[1] or 0)
-        errors = int(row[2] or 0)
+        async with self.db.session() as session:
+            row = await session.execute(
+                select(
+                    func.coalesce(func.sum(ApiUsageDaily.requests), 0),
+                    func.coalesce(func.sum(ApiUsageDaily.successes), 0),
+                    func.coalesce(func.sum(ApiUsageDaily.errors), 0),
+                    func.coalesce(func.sum(ApiUsageDaily.cache_hits), 0),
+                    func.max(ApiUsageDaily.last_request_at),
+                ).where(
+                    ApiUsageDaily.subject_type == subject_type,
+                    ApiUsageDaily.subject_id == subject_id,
+                    ApiUsageDaily.day >= _start_of_window(days),
+                )
+            )
+            requests, successes, errors, cache_hits, last_at = row.one()
+        requests = int(requests or 0)
+        successes = int(successes or 0)
         return {
             "days": days,
             "requests": requests,
             "successes": successes,
-            "errors": errors,
-            "cache_hits": int(row[3] or 0),
+            "errors": int(errors or 0),
+            "cache_hits": int(cache_hits or 0),
             "success_rate": round(successes / requests, 4) if requests else None,
-            "last_request_at": _iso(row[4]),
+            "last_request_at": as_iso(last_at),
         }
 
-    def recent_events(self, client_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    async def usage_summaries_users(
+        self, user_ids: list[str], days: int
+    ) -> dict[str, dict[str, Any]]:
+        async with self.db.session() as session:
+            result = await self._usage_summaries_bulk(session, "user", user_ids, days)
+        return {
+            user_id: result.get(user_id, {}).get("summary", self._empty_summary(days))
+            for user_id in user_ids
+        }
+
+    async def _usage_summaries_bulk(
+        self,
+        session,
+        subject_type: str,
+        subject_ids: list[str],
+        days: int,
+        *,
+        today_days: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if not subject_ids:
+            return {}
+        days = max(1, min(int(days), 90))
+        start = _start_of_window(days)
+        rows = (
+            await session.execute(
+                select(
+                    ApiUsageDaily.subject_id,
+                    ApiUsageDaily.day,
+                    ApiUsageDaily.requests,
+                    ApiUsageDaily.successes,
+                    ApiUsageDaily.errors,
+                    ApiUsageDaily.cache_hits,
+                    ApiUsageDaily.last_request_at,
+                ).where(
+                    ApiUsageDaily.subject_type == subject_type,
+                    ApiUsageDaily.subject_id.in_(subject_ids),
+                    ApiUsageDaily.day >= start,
+                )
+            )
+        ).all()
+        grouped: dict[str, dict[str, Any]] = {}
+        for subject_id, day, requests, successes, errors, cache_hits, last_at in rows:
+            entry = grouped.setdefault(
+                subject_id,
+                {
+                    "requests": 0,
+                    "successes": 0,
+                    "errors": 0,
+                    "cache_hits": 0,
+                    "last_request_at": None,
+                    "today": {
+                        "requests": 0,
+                        "successes": 0,
+                        "errors": 0,
+                        "cache_hits": 0,
+                        "last_request_at": None,
+                    },
+                },
+            )
+            entry["requests"] += int(requests or 0)
+            entry["successes"] += int(successes or 0)
+            entry["errors"] += int(errors or 0)
+            entry["cache_hits"] += int(cache_hits or 0)
+            if last_at and (entry["last_request_at"] is None or last_at > entry["last_request_at"]):
+                entry["last_request_at"] = last_at
+            if today_days and day >= _start_of_today():
+                entry["today"]["requests"] += int(requests or 0)
+                entry["today"]["successes"] += int(successes or 0)
+                entry["today"]["errors"] += int(errors or 0)
+                entry["today"]["cache_hits"] += int(cache_hits or 0)
+                if last_at and (
+                    entry["today"]["last_request_at"] is None
+                    or last_at > entry["today"]["last_request_at"]
+                ):
+                    entry["today"]["last_request_at"] = last_at
+
+        result: dict[str, dict[str, Any]] = {}
+        for subject_id, entry in grouped.items():
+            requests = entry["requests"]
+            result[subject_id] = {
+                "today": {
+                    "days": 1,
+                    "requests": entry["today"]["requests"],
+                    "successes": entry["today"]["successes"],
+                    "errors": entry["today"]["errors"],
+                    "cache_hits": entry["today"]["cache_hits"],
+                    "success_rate": (
+                        round(entry["today"]["successes"] / entry["today"]["requests"], 4)
+                        if entry["today"]["requests"]
+                        else None
+                    ),
+                    "last_request_at": as_iso(entry["today"]["last_request_at"]),
+                },
+                "seven": {
+                    "days": days,
+                    "requests": requests,
+                    "successes": entry["successes"],
+                    "errors": entry["errors"],
+                    "cache_hits": entry["cache_hits"],
+                    "success_rate": (
+                        round(entry["successes"] / requests, 4) if requests else None
+                    ),
+                    "last_request_at": as_iso(entry["last_request_at"]),
+                },
+                "summary": {
+                    "days": days,
+                    "requests": requests,
+                    "successes": entry["successes"],
+                    "errors": entry["errors"],
+                    "cache_hits": entry["cache_hits"],
+                    "success_rate": (
+                        round(entry["successes"] / requests, 4) if requests else None
+                    ),
+                    "last_request_at": as_iso(entry["last_request_at"]),
+                },
+            }
+        return result
+
+    def _empty_summary(self, days: int) -> dict[str, Any]:
+        return {
+            "days": days,
+            "requests": 0,
+            "successes": 0,
+            "errors": 0,
+            "cache_hits": 0,
+            "success_rate": None,
+            "last_request_at": None,
+        }
+
+    async def recent_events(
+        self, client_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
-        with self._lock:
-            if client_id:
-                rows = self._connection.execute(
-                    """
-                    SELECT e.ts, e.client_id, e.user_id, COALESCE(u.name, c.name, e.client_id, e.user_id),
-                           e.method, e.path, e.status, e.latency_ms, e.asin, e.cache_hit, e.key_id
-                    FROM api_events e
-                    LEFT JOIN api_clients c ON c.id = e.client_id
-                    LEFT JOIN users u ON u.id = e.user_id
-                    WHERE e.client_id = ? OR e.user_id = ?
-                    ORDER BY e.ts DESC LIMIT ?
-                    """,
-                    (client_id, client_id, limit),
-                ).fetchall()
-            else:
-                rows = self._connection.execute(
-                    """
-                    SELECT e.ts, e.client_id, e.user_id, COALESCE(u.name, c.name, e.client_id, e.user_id),
-                           e.method, e.path, e.status, e.latency_ms, e.asin, e.cache_hit, e.key_id
-                    FROM api_events e
-                    LEFT JOIN api_clients c ON c.id = e.client_id
-                    LEFT JOIN users u ON u.id = e.user_id
-                    ORDER BY e.ts DESC LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+        query = (
+            select(
+                ApiEvent.ts,
+                ApiEvent.client_id,
+                ApiEvent.user_id,
+                func.coalesce(User.name, ApiClient.name, ApiEvent.client_id, ApiEvent.user_id),
+                ApiEvent.method,
+                ApiEvent.path,
+                ApiEvent.status,
+                ApiEvent.latency_ms,
+                ApiEvent.asin,
+                ApiEvent.cache_hit,
+                ApiEvent.key_id,
+            )
+            .outerjoin(User, User.id == ApiEvent.user_id)
+            .outerjoin(ApiClient, ApiClient.id == ApiEvent.client_id)
+            .order_by(ApiEvent.ts.desc())
+            .limit(limit)
+        )
+        if client_id:
+            query = query.where(
+                or_(ApiEvent.client_id == client_id, ApiEvent.user_id == client_id)
+            )
+        async with self.db.session() as session:
+            rows = (await session.execute(query)).all()
         return [
             {
-                "at": _iso(row[0]),
+                "at": as_iso(row[0]),
                 "client_id": row[1],
                 "user_id": row[2],
                 "client_name": row[3] or row[1] or row[2],
@@ -417,21 +564,31 @@ class ApiStore:
             for row in rows
         ]
 
-    def recent_events_user(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    async def recent_events_user(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
-        with self._lock:
-            rows = self._connection.execute(
-                """
-                SELECT e.ts, e.user_id, COALESCE(u.name, e.user_id), e.method, e.path,
-                       e.status, e.latency_ms, e.asin, e.cache_hit
-                FROM api_events e LEFT JOIN users u ON u.id = e.user_id
-                WHERE e.user_id = ? ORDER BY e.ts DESC LIMIT ?
-                """,
-                (user_id, limit),
-            ).fetchall()
+        async with self.db.session() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        ApiEvent.ts,
+                        ApiEvent.user_id,
+                        func.coalesce(User.name, ApiEvent.user_id),
+                        ApiEvent.method,
+                        ApiEvent.path,
+                        ApiEvent.status,
+                        ApiEvent.latency_ms,
+                        ApiEvent.asin,
+                        ApiEvent.cache_hit,
+                    )
+                    .outerjoin(User, User.id == ApiEvent.user_id)
+                    .where(ApiEvent.user_id == user_id)
+                    .order_by(ApiEvent.ts.desc())
+                    .limit(limit)
+                )
+            ).all()
         return [
             {
-                "at": _iso(row[0]),
+                "at": as_iso(row[0]),
                 "user_id": row[1],
                 "client_name": row[2],
                 "method": row[3],
@@ -444,81 +601,65 @@ class ApiStore:
             for row in rows
         ]
 
-    def usage_summary_user(self, user_id: str, days: int = 7) -> dict[str, Any]:
-        days = max(1, min(int(days), 90))
-        start = _start_of_window(days)
-        with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT COUNT(*),
-                       SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
-                       SUM(cache_hit), MAX(ts)
-                FROM api_events WHERE user_id = ? AND ts >= ?
-                """,
-                (user_id, start),
-            ).fetchone()
-        requests = int(row[0] or 0)
-        successes = int(row[1] or 0)
-        return {
-            "days": days,
-            "requests": requests,
-            "successes": successes,
-            "errors": int(row[2] or 0),
-            "cache_hits": int(row[3] or 0),
-            "success_rate": round(successes / requests, 4) if requests else None,
-            "last_request_at": _iso(row[4]),
-        }
-
-    def usage_series(self, bucket: str = "hour", user_id: str | None = None) -> dict[str, Any]:
-        now = datetime.now(timezone.utc)
+    async def usage_series(
+        self, bucket: str = "hour", user_id: str | None = None
+    ) -> dict[str, Any]:
+        now = utcnow()
         if bucket == "hour":
             start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
-            fmt = "%Y-%m-%dT%H:00:00Z"
             labels = [
-                (start + timedelta(hours=i)).strftime(fmt) for i in range(24)
+                (start + timedelta(hours=index)).strftime(HOUR_FORMAT) for index in range(24)
             ]
+            trunc = func.date_trunc("hour", ApiEvent.ts)
         elif bucket == "month":
-            start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-            for _ in range(11):
-                start = (start - timedelta(days=1)).replace(day=1)
-            fmt = "%Y-%m"
+            start = _shift_month(_month_start(), -11)
             labels = []
             cursor = start
             for _ in range(12):
-                labels.append(cursor.strftime(fmt))
-                if cursor.month == 12:
-                    cursor = cursor.replace(year=cursor.year + 1, month=1)
-                else:
-                    cursor = cursor.replace(month=cursor.month + 1)
+                labels.append(cursor.strftime("%Y-%m"))
+                cursor = _shift_month(cursor, 1)
+            trunc = func.date_trunc("month", ApiEvent.ts)
         else:
             start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=29)
-            fmt = "%Y-%m-%d"
             labels = [
-                (start + timedelta(days=i)).strftime(fmt) for i in range(30)
+                (start + timedelta(days=index)).strftime("%Y-%m-%d") for index in range(30)
             ]
+            trunc = func.date_trunc("day", ApiEvent.ts)
 
-        where = "ts >= ?"
-        params: list[Any] = [start.timestamp()]
+        query = (
+            select(
+                trunc.label("bucket"),
+                func.count(),
+                func.coalesce(
+                    func.sum(case((ApiEvent.status < 400, 1), else_=0)), 0
+                ),
+                func.coalesce(
+                    func.sum(case((ApiEvent.status >= 400, 1), else_=0)), 0
+                ),
+                func.coalesce(func.sum(case((ApiEvent.cache_hit.is_(True), 1), else_=0)), 0),
+            )
+            .where(ApiEvent.ts >= start)
+            .group_by(trunc)
+            .order_by(trunc)
+        )
         if user_id:
-            where += " AND user_id = ?"
-            params.append(user_id)
-        with self._lock:
-            rows = self._connection.execute(
-                f"""
-                SELECT strftime('{fmt}', ts, 'unixepoch') AS bucket,
-                       COUNT(*),
-                       SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
-                       SUM(cache_hit)
-                FROM api_events WHERE {where}
-                GROUP BY bucket ORDER BY bucket
-                """,
-                tuple(params),
-            ).fetchall()
+            query = query.where(ApiEvent.user_id == user_id)
+        async with self.db.session() as session:
+            rows = (await session.execute(query)).all()
+
+        def label_for(value: datetime) -> str:
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            value = value.astimezone(timezone.utc)
+            if bucket == "hour":
+                return value.strftime(HOUR_FORMAT)
+            if bucket == "month":
+                return value.strftime("%Y-%m")
+            return value.strftime("%Y-%m-%d")
+
         by_label = {
-            row[0]: {
-                "label": row[0],
+            label_for(row[0]): {
+                "label": label_for(row[0]),
                 "requests": int(row[1] or 0),
                 "successes": int(row[2] or 0),
                 "errors": int(row[3] or 0),
@@ -535,39 +676,44 @@ class ApiStore:
         ]
         return {"bucket": bucket, "points": points}
 
-    def admin_summary(self, days: int = 7) -> dict[str, Any]:
+    async def admin_summary(self, days: int = 7) -> dict[str, Any]:
         days = max(1, min(int(days), 90))
         start = _start_of_window(days)
-        with self._lock:
-            clients = self._connection.execute("SELECT COUNT(*) FROM api_clients").fetchone()[0]
-            active_clients = self._connection.execute(
-                "SELECT COUNT(*) FROM api_clients WHERE active = 1"
-            ).fetchone()[0]
-            keys = self._connection.execute(
-                """
-                SELECT COUNT(*) FROM api_keys k
-                JOIN api_clients c ON c.id = k.client_id
-                WHERE k.revoked_at IS NULL AND c.active = 1
-                """
-            ).fetchone()[0]
-            events = self._connection.execute(
-                """
-                SELECT COUNT(*), SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), SUM(cache_hit)
-                FROM api_events WHERE ts >= ?
-                """,
-                (start,),
-            ).fetchone()
-        requests = int(events[0] or 0)
+        async with self.db.session() as session:
+            row = (
+                await session.execute(
+                    select(
+                        select(func.count()).select_from(ApiClient).scalar_subquery(),
+                        select(func.count())
+                        .select_from(ApiClient)
+                        .where(ApiClient.active.is_(True))
+                        .scalar_subquery(),
+                        select(func.count())
+                        .select_from(ApiKey)
+                        .join(ApiClient, ApiClient.id == ApiKey.client_id)
+                        .where(ApiKey.revoked_at.is_(None), ApiClient.active.is_(True))
+                        .scalar_subquery(),
+                        select(func.coalesce(func.sum(ApiUsageDaily.requests), 0)).where(
+                            ApiUsageDaily.day >= start
+                        ).scalar_subquery(),
+                        select(func.coalesce(func.sum(ApiUsageDaily.errors), 0)).where(
+                            ApiUsageDaily.day >= start
+                        ).scalar_subquery(),
+                        select(func.coalesce(func.sum(ApiUsageDaily.cache_hits), 0)).where(
+                            ApiUsageDaily.day >= start
+                        ).scalar_subquery(),
+                    )
+                )
+            ).one()
         return {
             "days": days,
-            "clients": int(clients),
-            "active_clients": int(active_clients),
-            "active_keys": int(keys),
-            "requests": requests,
-            "errors": int(events[1] or 0),
-            "cache_hits": int(events[2] or 0),
+            "clients": int(row[0] or 0),
+            "active_clients": int(row[1] or 0),
+            "active_keys": int(row[2] or 0),
+            "requests": int(row[3] or 0),
+            "errors": int(row[4] or 0),
+            "cache_hits": int(row[5] or 0),
         }
 
-    def close(self) -> None:
-        with self._lock:
-            self._connection.close()
+    async def close(self) -> None:
+        return None

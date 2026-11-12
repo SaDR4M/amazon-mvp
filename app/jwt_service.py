@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import jwt
 from jwt import ExpiredSignatureError, InvalidTokenError
@@ -52,7 +52,7 @@ def _payload(
     }
 
 
-def issue_pair(
+async def issue_pair(
     *,
     settings: Settings,
     store: AuthStore,
@@ -61,12 +61,15 @@ def issue_pair(
     user_agent: str | None = None,
     ip: str | None = None,
 ) -> TokenPair:
-    now = time.time()
+    now = datetime.now(timezone.utc)
+    now_ts = now.timestamp()
     family = family_id or uuid.uuid4().hex
     access_jti = uuid.uuid4().hex
     refresh_jti = uuid.uuid4().hex
-    access_exp = int(now + settings.access_token_minutes * 60)
-    refresh_exp = int(now + settings.refresh_token_days * 86400)
+    access_expires_at = now + timedelta(minutes=settings.access_token_minutes)
+    refresh_expires_at = now + timedelta(days=settings.refresh_token_days)
+    access_exp = int(access_expires_at.timestamp())
+    refresh_exp = int(refresh_expires_at.timestamp())
 
     access = jwt.encode(
         _payload(
@@ -75,7 +78,7 @@ def issue_pair(
             role=user["role"],
             jti=access_jti,
             token_type="access",
-            issued_at=now,
+            issued_at=now_ts,
             expires_at=access_exp,
         ),
         settings.jwt_secret,
@@ -88,29 +91,29 @@ def issue_pair(
             role=user["role"],
             jti=refresh_jti,
             token_type="refresh",
-            issued_at=now,
+            issued_at=now_ts,
             expires_at=refresh_exp,
         ),
         settings.jwt_secret,
         algorithm=settings.jwt_algorithm,
     )
 
-    store.create_token(
+    await store.create_token(
         jti=access_jti,
         user_id=user["id"],
         token_type="access",
         issued_at=now,
-        expires_at=access_exp,
+        expires_at=access_expires_at,
         family_id=family,
         user_agent=user_agent,
         ip=ip,
     )
-    store.create_token(
+    await store.create_token(
         jti=refresh_jti,
         user_id=user["id"],
         token_type="refresh",
         issued_at=now,
-        expires_at=refresh_exp,
+        expires_at=refresh_expires_at,
         family_id=family,
         user_agent=user_agent,
         ip=ip,
@@ -145,22 +148,22 @@ def decode_token(token: str, settings: Settings, expected_type: str) -> dict:
     return payload
 
 
-def verify_access(token: str, settings: Settings, store: AuthStore) -> tuple[dict, dict]:
+async def verify_access(token: str, settings: Settings, store: AuthStore) -> tuple[dict, dict]:
     payload = decode_token(token, settings, "access")
     jti = str(payload.get("jti"))
-    if store.is_access_blacklisted(jti):
+    if await store.is_access_blacklisted(jti):
         raise TokenError("Access token has been revoked")
-    record = store.get_token(jti)
+    record = await store.get_token(jti)
     if record is None or record.get("revoked_at"):
         raise TokenError("Access token is not active")
-    user = store.get_user(str(payload.get("sub")))
+    user = await store.get_user(str(payload.get("sub")))
     if user is None or not user.get("active"):
         raise TokenError("User is inactive or missing")
-    store.mark_token_used(jti)
+    await store.mark_token_used(jti)
     return user, payload
 
 
-def rotate_refresh(
+async def rotate_refresh(
     *,
     token: str,
     settings: Settings,
@@ -170,16 +173,16 @@ def rotate_refresh(
 ) -> tuple[TokenPair, dict]:
     payload = decode_token(token, settings, "refresh")
     jti = str(payload.get("jti"))
-    record = store.get_token(jti)
+    record = await store.get_token(jti)
     if record is None:
         raise TokenError("Refresh token is unknown")
     if record.get("revoked_at"):
-        store.revoke_family(record["family_id"])
+        await store.revoke_family(record["family_id"])
         raise TokenError("Refresh token reuse detected; family revoked")
-    user = store.get_user(record["user_id"])
+    user = await store.get_user(record["user_id"])
     if user is None or not user.get("active"):
         raise TokenError("User is inactive or missing")
-    pair = issue_pair(
+    pair = await issue_pair(
         settings=settings,
         store=store,
         user=user,
@@ -187,8 +190,8 @@ def rotate_refresh(
         user_agent=user_agent,
         ip=ip,
     )
-    if not store.revoke_token(jti, replaced_by=pair.refresh_jti):
+    if not await store.revoke_token(jti, replaced_by=pair.refresh_jti):
         # Another request consumed this refresh token first; fail closed.
-        store.revoke_family(record["family_id"])
+        await store.revoke_family(record["family_id"])
         raise TokenError("Refresh token reuse detected; family revoked")
     return pair, user
