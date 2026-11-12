@@ -30,6 +30,9 @@ cp -n config/egresses.example.yaml config/egresses.yaml
 # Check one proxy (each check sends a real Amazon request).
 .venv/bin/python scripts/check_egress.py --name ae-emirates
 
+# In a separate terminal: start the imported sing-box proxy ports
+./scripts/run_singbox.sh
+
 # Run the API
 ./run.sh
 # or: .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -38,6 +41,10 @@ cp -n config/egresses.example.yaml config/egresses.yaml
 ./scripts/run_worker.sh
 ./scripts/run_scheduler.sh
 ```
+
+Start sing-box **before** the worker if you want the worker to discover all
+10001–10060 exits at startup. If you start new proxy ports later, restart the
+worker or run **Discover exit IPs** and then restart the worker.
 
 The Celery worker must run on the host (not in a normal Docker network) because
 it uses the local sing-box proxy ports on `127.0.0.1`.
