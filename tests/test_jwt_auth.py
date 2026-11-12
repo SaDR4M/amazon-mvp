@@ -8,6 +8,7 @@ from app.config import Settings
 from app.fetchers.mock import MockFetcher
 from app.main import create_app
 from tests.db_utils import TEST_DATABASE_URL
+from tests.redis_utils import TEST_REDIS_URL
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PRODUCT_FIXTURE = FIXTURES / "amazon_ae_product.html.gz"
@@ -20,6 +21,9 @@ def _settings(tmp_path: Path) -> Settings:
         _env_file=None,
         database_url=TEST_DATABASE_URL,
         db_auto_create=True,
+        redis_url=TEST_REDIS_URL,
+        redis_key_prefix="amz:test",
+        idempotency_ttl_seconds=60,
         egress_config_path=tmp_path / "egresses.yaml",
         fetch_backend="mock",
         api_require_key=True,
@@ -328,3 +332,27 @@ def test_jobs_are_scoped_to_their_owner(tmp_path: Path) -> None:
         assert client.get(f"/v1/jobs/{job_id}", headers=other_headers).status_code == 404
         assert client.get(f"/v1/jobs/{job_id}", headers=admin_headers).status_code == 200
         assert client.get(f"/v1/jobs/{job_id}", headers=owner_headers).status_code == 200
+
+
+def test_idempotency_does_not_double_reserve_quota(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        _create_user(client, email="idem@test", name="Idem", daily_quota=1)
+        headers = {**_auth(_login(client, "idem@test")), "Idempotency-Key": "same-fetch"}
+
+        first = client.post(
+            "/v1/products/resolve",
+            headers=headers,
+            json={"url": EXAMPLE, "wait_ms": 0},
+        )
+        second = client.post(
+            "/v1/products/resolve",
+            headers=headers,
+            json={"url": EXAMPLE, "wait_ms": 0},
+        )
+        assert first.status_code == 202
+        assert second.status_code == 202
+        assert first.json()["job_id"] == second.json()["job_id"]
+
+        me = client.get("/v1/me", headers=headers).json()
+        assert me["fetches_used_today"] + me["fetches_reserved"] == 1

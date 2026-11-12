@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -37,9 +37,11 @@ from app.services.api_store import ApiStore
 from app.services.auth_store import AuthStore
 from app.services.cache import ProductCache
 from app.services.block_probe import BlockProbeStore
+from app.services.idempotency import IdempotencyStore
 from app.services.jobs import JobManager
 from app.services.product import ProductService
 from app.services.quota import QuotaService
+from app.services.redis_cache import RedisCache
 from app.services.stats import Stats
 from app.services.usage import UsageStore
 
@@ -80,7 +82,14 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         )
         if settings.db_auto_create:
             await db.create_all()
-        cache = ProductCache(db)
+        redis = RedisCache(
+            settings.redis_url,
+            prefix=settings.redis_key_prefix,
+            enabled=settings.redis_enabled,
+            socket_timeout=settings.redis_socket_timeout,
+        )
+        cache = ProductCache(db, redis)
+        idempotency = IdempotencyStore(redis, settings.idempotency_ttl_seconds)
         usage = UsageStore(db)
         api_store = ApiStore(db)
         auth_store = AuthStore(db)
@@ -117,6 +126,8 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.settings = settings
         app.state.db = db
         app.state.cache = cache
+        app.state.redis = redis
+        app.state.idempotency = idempotency
         app.state.usage = usage
         app.state.api_store = api_store
         app.state.auth_store = auth_store
@@ -201,6 +212,10 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             },
             headers=headers,
         )
+
+    def _idem_scope(client: dict, endpoint: str) -> str:
+        subject = client.get("quota_subject_id") or client.get("client_id") or "anonymous"
+        return f"{endpoint}:{subject}"
 
     async def _quota_status(request: Request, client: dict) -> dict:
         subject_type = client.get("quota_subject_type")
@@ -462,75 +477,105 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             504: {"description": "Upstream fetch timed out."},
         },
     )
-    async def resolve_product(payload: ResolveRequest, request: Request):
-        if payload.enrich_variants:
-            raise NotImplementedFeatureError(
-                "Variant price/image enrichment is intentionally not part of the MVP. "
-                "Fetch the selected variant URL instead."
+    async def resolve_product(
+        payload: ResolveRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        client = request.state.api_client
+        if idempotency_key and len(idempotency_key) > 200:
+            raise HTTPException(status_code=422, detail="Idempotency-Key is too long")
+        scope = _idem_scope(client, "resolve")
+        idem = await request.app.state.idempotency.begin(scope, idempotency_key)
+        if idem.state == "completed":
+            return JSONResponse(
+                status_code=idem.status_code or 200,
+                content=idem.body or {},
+            )
+        if idem.state == "in_progress":
+            raise HTTPException(
+                status_code=409,
+                detail="Request with this Idempotency-Key is already in progress",
+                headers={"Retry-After": "1"},
             )
 
-        parsed = parse_amazon_url(payload.url)
-        service: ProductService = request.app.state.service
-        stats: Stats = request.app.state.stats
-
-        if not payload.refresh:
-            cached = await service.get_cached(parsed)
-            if cached is not None:
-                stats.cache_hits += 1
-                return JSONResponse(
-                    status_code=200,
-                    content=_product_json(cached),
-                    headers={"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
+        async def run() -> tuple[int, dict[str, Any], dict[str, str]]:
+            if payload.enrich_variants:
+                raise NotImplementedFeatureError(
+                    "Variant price/image enrichment is intentionally not part of the MVP. "
+                    "Fetch the selected variant URL instead."
                 )
 
-        client = request.state.api_client
-        job_id = uuid.uuid4().hex
-        reserved = False
-        if client.get("quota_subject_type"):
-            reserved = await _reserve_quota(request, [job_id])
-            if not reserved:
-                error = await _quota_exceeded(request)
-                raise error
-        try:
-            job = request.app.state.jobs.submit(
-                str(payload.url),
-                refresh=payload.refresh,
-                job_id=job_id,
-                owner_user_id=client.get("user_id"),
-                owner_client_id=client.get("client_id"),
-                quota_reserved=reserved,
-            )
-        except Exception:
-            if reserved:
-                await request.app.state.quota.release(job_id)
-            raise
-        wait_ms = payload.wait_ms
-        if wait_ms is None:
-            wait_ms = request.app.state.settings.wait_ms_default
-        wait_ms = min(wait_ms, request.app.state.settings.wait_ms_max)
+            parsed = parse_amazon_url(payload.url)
+            service: ProductService = request.app.state.service
+            stats: Stats = request.app.state.stats
 
-        if wait_ms > 0:
+            if not payload.refresh:
+                cached = await service.get_cached(parsed)
+                if cached is not None:
+                    stats.cache_hits += 1
+                    return (
+                        200,
+                        _product_json(cached),
+                        {"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
+                    )
+
+            job_id = uuid.uuid4().hex
+            reserved = False
+            if client.get("quota_subject_type"):
+                reserved = await _reserve_quota(request, [job_id])
+                if not reserved:
+                    error = await _quota_exceeded(request)
+                    raise error
             try:
-                await asyncio.wait_for(job.done.wait(), timeout=wait_ms / 1000)
-            except asyncio.TimeoutError:
-                pass
+                job = request.app.state.jobs.submit(
+                    str(payload.url),
+                    refresh=payload.refresh,
+                    job_id=job_id,
+                    owner_user_id=client.get("user_id"),
+                    owner_client_id=client.get("client_id"),
+                    quota_reserved=reserved,
+                )
+            except Exception:
+                if reserved:
+                    await request.app.state.quota.release(job_id)
+                raise
 
-        if job.status == "succeeded" and job.result is not None:
-            return JSONResponse(
-                status_code=200,
-                content=_product_json(job.result),
-                headers={"X-Cache": "MISS", "X-ASIN": job.result.requested_asin},
-            )
-        if job.status == "failed":
-            if isinstance(job.exception, AppError):
-                raise job.exception
-            raise HTTPException(status_code=500, detail=job.error or "Unknown job failure")
+            wait_ms = payload.wait_ms
+            if wait_ms is None:
+                wait_ms = request.app.state.settings.wait_ms_default
+            wait_ms = min(wait_ms, request.app.state.settings.wait_ms_max)
 
-        return JSONResponse(
-            status_code=202,
-            content=job.view(),
-            headers={"Location": f"/v1/jobs/{job.id}"},
+            if wait_ms > 0:
+                try:
+                    await asyncio.wait_for(job.done.wait(), timeout=wait_ms / 1000)
+                except asyncio.TimeoutError:
+                    pass
+
+            if job.status == "succeeded" and job.result is not None:
+                return (
+                    200,
+                    _product_json(job.result),
+                    {"X-Cache": "MISS", "X-ASIN": job.result.requested_asin},
+                )
+            if job.status == "failed":
+                if isinstance(job.exception, AppError):
+                    raise job.exception
+                raise HTTPException(
+                    status_code=500, detail=job.error or "Unknown job failure"
+                )
+
+            return 202, job.view(), {"Location": f"/v1/jobs/{job.id}"}
+
+        try:
+            status_code, body, headers = await run()
+        except Exception:
+            await request.app.state.idempotency.release(scope, idempotency_key)
+            raise
+        await request.app.state.idempotency.save(
+            scope, idempotency_key, status_code, body
         )
+        return JSONResponse(status_code=status_code, content=body, headers=headers)
 
     @router.get(
         "/jobs/{job_id}",
@@ -579,40 +624,74 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         description="Validates and queues up to 50 Amazon.ae URLs. Poll each job via `/v1/jobs/{job_id}`.",
         responses={422: {"description": "One or more URLs are invalid/unsupported."}},
     )
-    async def import_products(payload: ImportRequest, request: Request):
-        parsed_urls = [parse_amazon_url(url) for url in payload.urls]
+    async def import_products(
+        payload: ImportRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         client = request.state.api_client
-        job_ids = [uuid.uuid4().hex for _ in parsed_urls]
-        reserved = False
-        if client.get("quota_subject_type"):
-            reserved = await _reserve_quota(request, job_ids)
-            if not reserved:
-                error = await _quota_exceeded(request)
-                raise error
-        jobs = []
-        try:
-            for job_id, parsed in zip(job_ids, parsed_urls):
-                jobs.append(
-                    request.app.state.jobs.submit(
-                        str(parsed.original_url),
-                        refresh=payload.refresh,
-                        job_id=job_id,
-                        owner_user_id=client.get("user_id"),
-                        owner_client_id=client.get("client_id"),
-                        quota_reserved=reserved,
+        if idempotency_key and len(idempotency_key) > 200:
+            raise HTTPException(status_code=422, detail="Idempotency-Key is too long")
+        scope = _idem_scope(client, "import")
+        idem = await request.app.state.idempotency.begin(scope, idempotency_key)
+        if idem.state == "completed":
+            return JSONResponse(
+                status_code=idem.status_code or 202,
+                content=idem.body or {},
+            )
+        if idem.state == "in_progress":
+            raise HTTPException(
+                status_code=409,
+                detail="Request with this Idempotency-Key is already in progress",
+                headers={"Retry-After": "1"},
+            )
+
+        async def run() -> dict[str, Any]:
+            parsed_urls = [parse_amazon_url(url) for url in payload.urls]
+            job_ids = [uuid.uuid4().hex for _ in parsed_urls]
+            reserved = False
+            if client.get("quota_subject_type"):
+                reserved = await _reserve_quota(request, job_ids)
+                if not reserved:
+                    error = await _quota_exceeded(request)
+                    raise error
+            jobs = []
+            try:
+                for job_id, parsed in zip(job_ids, parsed_urls):
+                    jobs.append(
+                        request.app.state.jobs.submit(
+                            str(parsed.original_url),
+                            refresh=payload.refresh,
+                            job_id=job_id,
+                            owner_user_id=client.get("user_id"),
+                            owner_client_id=client.get("client_id"),
+                            quota_reserved=reserved,
+                        )
                     )
-                )
+            except Exception:
+                if reserved:
+                    for job_id in job_ids:
+                        await request.app.state.quota.release(job_id)
+                raise
+            return {
+                "jobs": [
+                    {
+                        "job_id": job.id,
+                        "status": job.status,
+                        "url": job.url,
+                        "asin": parsed.asin,
+                    }
+                    for job, parsed in zip(jobs, parsed_urls)
+                ]
+            }
+
+        try:
+            body = await run()
         except Exception:
-            if reserved:
-                for job_id in job_ids:
-                    await request.app.state.quota.release(job_id)
+            await request.app.state.idempotency.release(scope, idempotency_key)
             raise
-        return {
-            "jobs": [
-                {"job_id": job.id, "status": job.status, "url": job.url, "asin": parsed.asin}
-                for job, parsed in zip(jobs, parsed_urls)
-            ]
-        }
+        await request.app.state.idempotency.save(scope, idempotency_key, 202, body)
+        return JSONResponse(status_code=202, content=body)
 
     app.include_router(auth_router)
     app.include_router(router)

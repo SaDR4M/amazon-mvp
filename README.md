@@ -48,6 +48,41 @@ development helper starts a project cluster on port 55432 and creates the
 Alembic is the schema source of truth. `DB_AUTO_CREATE=true` is convenient for
 local development; for production run `alembic upgrade head` explicitly.
 
+### Redis cache and idempotency
+
+Redis is an optional hot cache in front of PostgreSQL. If Redis is unavailable,
+the API continues to work from PostgreSQL and idempotency is disabled.
+
+```bash
+REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_ENABLED=true
+REDIS_KEY_PREFIX=amz:dev
+IDEMPOTENCY_TTL_SECONDS=3600
+```
+
+Keys are versioned and namespaced:
+
+```text
+amz:{env}:product:v1:{marketplace}:{asin}
+amz:{env}:idem:{endpoint}:v1:{sha256(idempotency-key)}
+```
+
+Send `Idempotency-Key` on `POST /v1/products/resolve` or
+`POST /v1/products/import` to make retries safe. The same key returns the
+original response for `IDEMPOTENCY_TTL_SECONDS`; a concurrent duplicate gets
+`409` while the first request is still in progress.
+
+For durable idempotency and queue use, enable Redis AOF:
+
+```conf
+appendonly yes
+appendfsync everysec
+maxmemory-policy allkeys-lru
+```
+
+The product cache is always reconstructible from PostgreSQL; only idempotency
+keys rely on Redis persistence.
+
 The example proxy config points at v2rayN's local SOCKS port:
 
 ```yaml
@@ -515,8 +550,9 @@ global `API_KEY` env var is also still accepted.
 
 Tests use the PostgreSQL database at `TEST_DATABASE_URL` (default
 `postgresql+psycopg://amazon_ae:amazon_ae@127.0.0.1:55432/amazon_ae_test`) and
-reset the schema between runs. Start the local cluster first with
-`./scripts/dev_postgres.sh start`.
+Redis DB 15 at `TEST_REDIS_URL` (default `redis://127.0.0.1:6379/15`). The
+schema and Redis test DB are reset between runs. Start the local cluster first
+with `./scripts/dev_postgres.sh start`.
 
 The parser tests use a real Amazon.ae HTML fixture captured for ASIN
 `B0CNT61VMZ`, plus an Amazon block-page fixture.
@@ -547,8 +583,11 @@ app/
   jwt_service.py        issue, verify, rotate and reuse detection
   services/auth_store.py users, token families, access-token blacklist
   services/api_store.py clients, keys, event tracking
+  services/quota.py     daily fetch quota + reservation lifecycle
+  services/redis_cache.py Redis product cache wrapper
+  services/idempotency.py Redis request idempotency
   services/            cache, jobs, product service, stats, usage, block-probe reader
-  services/cache.py    PostgreSQL product JSONB cache
+  services/cache.py    PostgreSQL + Redis product cache
   services/usage.py    egress counters + persisted exit state
 ../amazon-ae-admin/    Next.js admin console (separate repo)
 config/egresses.example.yaml

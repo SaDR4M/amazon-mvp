@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     db_auto_create: bool = True
     db_pool_size: int = 5
     db_max_overflow: int = 10
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    redis_enabled: bool = True
+    redis_key_prefix: str = "amz:dev"
+    redis_socket_timeout: float = 1.0
+    idempotency_ttl_seconds: int = 3600
     cache_ttl_seconds: int = 600
     save_raw_html: bool = False
     raw_html_dir: Path = Path("data/raw")

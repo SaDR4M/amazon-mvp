@@ -83,7 +83,12 @@ class ProductService:
         latency_ms = int((time.perf_counter() - started) * 1000)
         product = product.model_copy(update={"latency_ms": latency_ms, "cache_hit": False})
         self.stats.observe_latency(latency_ms)
-        await self.cache.put(parsed.asin, parsed.marketplace, product.model_dump())
+        await self.cache.put(
+            parsed.asin,
+            parsed.marketplace,
+            product.model_dump(),
+            self.settings.cache_ttl_seconds,
+        )
 
         if self.settings.save_raw_html:
             await asyncio.to_thread(self._save_raw, parsed.asin, fetch_result.html)

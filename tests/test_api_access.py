@@ -8,6 +8,7 @@ from app.config import Settings
 from app.fetchers.mock import MockFetcher
 from app.main import create_app
 from tests.db_utils import TEST_DATABASE_URL
+from tests.redis_utils import TEST_REDIS_URL
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PRODUCT_FIXTURE = FIXTURES / "amazon_ae_product.html.gz"
@@ -19,6 +20,9 @@ def _app(tmp_path: Path, *, daily_quota: int = 10):
         _env_file=None,
         database_url=TEST_DATABASE_URL,
         db_auto_create=True,
+        redis_url=TEST_REDIS_URL,
+        redis_key_prefix="amz:test",
+        idempotency_ttl_seconds=60,
         egress_config_path=tmp_path / "egresses.yaml",
         fetch_backend="mock",
         api_require_key=True,

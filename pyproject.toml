@@ -20,6 +20,7 @@ dependencies = [
   "SQLAlchemy[asyncio]>=2.0",
   "psycopg[binary]>=3.2",
   "alembic>=1.14",
+  "redis[hiredis]>=5.0",
 ]
 
 [project.optional-dependencies]
