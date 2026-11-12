@@ -207,3 +207,33 @@ class ApiClientUpdate(BaseModel):
 
 class ApiKeyCreate(BaseModel):
     label: str | None = Field(default=None, max_length=100)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, min_length=10)
+
+
+class UserCreate(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    name: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=8, max_length=200)
+    role: str = "user"
+    daily_quota: int = Field(default=1000, ge=1)
+    active: bool = True
+
+
+class UserUpdate(BaseModel):
+    email: str | None = Field(default=None, min_length=3, max_length=200)
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    role: str | None = None
+    daily_quota: int | None = Field(default=None, ge=1)
+    active: bool | None = None
+
+
+class PasswordUpdate(BaseModel):
+    password: str = Field(min_length=8, max_length=200)

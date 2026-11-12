@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from app.admin.config_store import ConfigStore
 from app.admin.routes import router as admin_router
 from app.api_auth import require_api_client
+from app.auth_routes import router as auth_router
 from app.config import Settings
 from app.errors import AppError, NotImplementedFeatureError
 from app.fetchers.base import Fetcher
@@ -30,6 +31,7 @@ from app.models import (
 )
 from app.parser.url import parse_amazon_url
 from app.services.api_store import ApiStore
+from app.services.auth_store import AuthStore
 from app.services.cache import ProductCache
 from app.services.block_probe import BlockProbeStore
 from app.services.jobs import JobManager
@@ -69,7 +71,20 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         cache = ProductCache(settings.database_path)
         usage = UsageStore(settings.usage_database_path)
         api_store = ApiStore(settings.api_database_path)
+        auth_store = AuthStore(settings.api_database_path)
         block_probes = BlockProbeStore(settings.block_probe_db_path)
+        if (
+            settings.bootstrap_admin_email
+            and settings.bootstrap_admin_password
+            and auth_store.get_user_by_email(settings.bootstrap_admin_email) is None
+        ):
+            auth_store.create_user(
+                email=settings.bootstrap_admin_email,
+                name="Admin",
+                password=settings.bootstrap_admin_password,
+                role="admin",
+            )
+            logger.warning("bootstrap admin created for %s", settings.bootstrap_admin_email)
         config_store = ConfigStore(
             settings.egress_config_path,
             allow_remote_proxy=settings.allow_remote_proxy,
@@ -82,6 +97,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.cache = cache
         app.state.usage = usage
         app.state.api_store = api_store
+        app.state.auth_store = auth_store
         app.state.block_probes = block_probes
         app.state.config_store = config_store
         app.state.stats = stats
@@ -101,6 +117,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         finally:
             await jobs.close()
             await active_fetcher.close()
+            auth_store.close()
             api_store.close()
             usage.close()
             cache.close()
@@ -164,7 +181,12 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     @app.middleware("http")
     async def track_v1_usage(request: Request, call_next):
         path = request.url.path
-        if not path.startswith("/v1/") or path in {"/v1/usage", "/v1/me"}:
+        if (
+            not path.startswith("/v1/")
+            or path == "/v1/me"
+            or path.startswith("/v1/usage")
+            or path.startswith("/v1/history")
+        ):
             return await call_next(request)
         started = time.perf_counter()
         response = None
@@ -175,10 +197,13 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             return response
         finally:
             client = getattr(request.state, "api_client", None)
-            if client and client.get("client_id") not in {None, "anonymous"}:
+            if client and client.get("client_id") != "anonymous" and client.get("auth_type") != "anonymous":
+                user_id = client.get("user_id")
+                client_id = client.get("client_id") or user_id
                 try:
                     request.app.state.api_store.record_event(
-                        client_id=client["client_id"],
+                        client_id=client_id,
+                        user_id=user_id,
                         key_id=client.get("key_id"),
                         method=request.method,
                         path=path,
@@ -239,14 +264,30 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "egresses": request.app.state.fetcher.snapshot(),
         }
 
-    @router.get("/me", tags=["account"], summary="Current API client and quota")
+    @router.get("/me", tags=["account"], summary="Current user/client and quota")
     async def me(request: Request):
         client = request.state.api_client
-        if client.get("client_id") == "anonymous":
-            raise HTTPException(status_code=401, detail="API key required")
+        if client.get("auth_type") == "anonymous":
+            raise HTTPException(status_code=401, detail="Authentication required")
         store = request.app.state.api_store
+        if client.get("user_id"):
+            user = request.app.state.auth_store.get_user(client["user_id"])
+            if user is None:
+                raise HTTPException(status_code=401, detail="User not found")
+            return {
+                "client_id": None,
+                "user_id": user["id"],
+                "name": user["name"],
+                "email": user["email"],
+                "role": user["role"],
+                "daily_quota": user["daily_quota"],
+                "used_today": store.count_events_today_user(user["id"]),
+                "usage_today": store.usage_summary_user(user["id"], 1),
+                "usage_7d": store.usage_summary_user(user["id"], 7),
+            }
         return {
             "client_id": client["client_id"],
+            "user_id": None,
             "name": client["name"],
             "key_prefix": client.get("key_prefix"),
             "daily_quota": client["daily_quota"],
@@ -255,23 +296,54 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "usage_7d": store.usage_summary(client["client_id"], 7),
         }
 
-    @router.get("/usage", tags=["account"], summary="Current API client usage and recent requests")
+    @router.get("/usage", tags=["account"], summary="Current user/client usage and recent requests")
     async def my_usage(
         request: Request,
         days: int = Query(default=7, ge=1, le=90),
     ):
         client = request.state.api_client
-        if client.get("client_id") == "anonymous":
-            raise HTTPException(status_code=401, detail="API key required")
+        if client.get("auth_type") == "anonymous":
+            raise HTTPException(status_code=401, detail="Authentication required")
         store = request.app.state.api_store
+        if client.get("user_id"):
+            return {
+                "client_id": None,
+                "user_id": client["user_id"],
+                "name": client["name"],
+                "daily_quota": client["daily_quota"],
+                "used_today": store.count_events_today_user(client["user_id"]),
+                "summary": store.usage_summary_user(client["user_id"], days),
+                "recent": store.recent_events_user(client["user_id"], 50),
+            }
         return {
             "client_id": client["client_id"],
+            "user_id": None,
             "name": client["name"],
             "daily_quota": client["daily_quota"],
             "used_today": store.count_events_today(client["client_id"]),
             "summary": store.usage_summary(client["client_id"], days),
             "recent": store.recent_events(client["client_id"], 50),
         }
+
+    @router.get("/usage/series", tags=["account"], summary="Usage timeseries for charts")
+    async def my_usage_series(
+        request: Request,
+        bucket: str = Query(default="hour", pattern="^(hour|day|month)$"),
+    ):
+        client = request.state.api_client
+        if not client.get("user_id"):
+            raise HTTPException(status_code=401, detail="JWT user required")
+        return request.app.state.api_store.usage_series(bucket=bucket, user_id=client["user_id"])
+
+    @router.get("/history", tags=["account"], summary="Recent API request history")
+    async def my_history(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        client = request.state.api_client
+        if not client.get("user_id"):
+            raise HTTPException(status_code=401, detail="JWT user required")
+        return {"events": request.app.state.api_store.recent_events_user(client["user_id"], limit)}
 
     @router.get(
         "/egresses",
@@ -413,6 +485,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             ]
         }
 
+    app.include_router(auth_router)
     app.include_router(router)
     app.include_router(admin_router)
     return app

@@ -19,24 +19,24 @@ that same page. It does not fetch every child variant.
 
 ## Authentication
 
-`/v1` uses per-client API keys (`API_REQUIRE_KEY=true` by default). Create a
-client and key in the Next.js admin under **API access**.
+`/v1` requires authentication (`API_REQUIRE_KEY=true` by default). JWT access
+tokens are primary; legacy API keys remain while `LEGACY_API_KEYS_ENABLED=true`.
+
+Get a token pair with `POST /auth/token`, then send:
 
 ```http
-X-API-Key: amz_...
+Authorization: Bearer <JWT access token>
 ```
 
-or:
+Access tokens last 15 minutes and refresh tokens 7 days by default. Refresh
+tokens rotate on every use and reuse revokes the token family. Missing, invalid,
+expired or revoked tokens return `401`; a user over their daily quota returns
+`429`. Browser clients use `POST /auth/login`, which puts the refresh token in
+an HttpOnly cookie.
 
-```http
-Authorization: Bearer amz_...
-```
-
-Missing, invalid, revoked or inactive keys return `401`. A client over its daily
-quota returns `429`. See [`PUBLIC_API.md`](./PUBLIC_API.md) for the public API
-guide, key creation, quotas and examples.
-
-The optional legacy `API_KEY` env var is still accepted as one global key.
+Legacy clients can still send `X-API-Key: amz_...` or
+`Authorization: Bearer amz_...`. See [`PUBLIC_API.md`](./PUBLIC_API.md) for the
+JWT flow, user creation, RBAC/ABAC, quotas and examples.
 
 ## Conventions
 
@@ -373,8 +373,9 @@ Use this to see which VPN ports are healthy and which are cooling down.
 
 | HTTP | `code` | Meaning |
 |---|---|---|
-| 401 | — | Missing/invalid/revoked/inactive `X-API-Key` |
-| 429 | — | Client daily API quota exceeded |
+| 401 | — | Missing/invalid/expired/revoked token |
+| 403 | — | Authenticated but not allowed (RBAC/ABAC) |
+| 429 | — | User daily API quota exceeded |
 | 404 | `PRODUCT_NOT_FOUND` | Amazon returned 404, or ASIN not cached |
 | 422 | `INVALID_URL` | URL has no ASIN, is empty/too long, or is a short link |
 | 422 | `UNSUPPORTED_MARKETPLACE` | Host is not `amazon.ae` |
@@ -400,14 +401,14 @@ Example:
 
 ---
 
-## Admin UI/API (Phase 1)
+## Admin API (JWT)
 
-The UI is served at `/admin`. It manages local egress ports and shows persisted
-daily usage. Admin API calls require `X-Admin-Token` when `ADMIN_TOKEN` is set;
-otherwise they are allowed only from loopback.
+The admin console is the separate Next.js frontend at `http://127.0.0.1:3000`.
+Admin API calls require an admin JWT. `X-Admin-Token` is also accepted when
+`ADMIN_TOKEN` is set, for CLI scripts. There is no unauthenticated loopback
+bypass.
 
 ```text
-GET    /admin
 GET    /admin/api/overview
 GET    /admin/api/egresses
 POST   /admin/api/egresses
@@ -428,10 +429,25 @@ POST   /admin/api/keys/{key_id}/revoke
 GET    /admin/api/clients/{client_id}/usage?days=7
 GET    /admin/api/activity?limit=50
 GET    /admin/api/api-overview
+GET    /admin/api/users
+POST   /admin/api/users
+PATCH  /admin/api/users/{user_id}
+POST   /admin/api/users/{user_id}/password
+GET    /admin/api/users/{user_id}/tokens
+POST   /admin/api/users/{user_id}/tokens/revoke-all
+GET    /admin/api/tokens?active_only=true
+POST   /admin/api/tokens/{jti}/revoke
+GET    /admin/api/analytics/usage?bucket=hour|day|month
+GET    /admin/api/analytics/summary
 ```
 
-API-client endpoints support public API access and tracking. The full key is
-returned only once by `POST /admin/api/clients/{client_id}/keys`.
+Admin user endpoints return token metadata only, never raw JWTs. Access-token
+revocation adds the `jti` to the blacklist until expiry; refresh revocation uses
+the token family. Usage analytics are available per hour, day, or month and can
+be filtered by `user_id`.
+
+API-client endpoints support the legacy public API access path. The full legacy
+key is returned only once by `POST /admin/api/clients/{client_id}/keys`.
 
 `GET /admin/api/exits` returns the real exit-IP view: geo, ports grouped under
 the IP, requests vs per-IP cap, successes/blocks, consecutive blocks, cooldown,
@@ -447,8 +463,12 @@ Methodology: [`BLOCK_TEST.md`](./BLOCK_TEST.md).
 Add an egress:
 
 ```bash
+ADMIN_ACCESS=$(curl -s -X POST http://127.0.0.1:8000/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"email":"admin@local","password":"..."}' | jq -r .access_token)
+
 curl -X POST http://127.0.0.1:8000/admin/api/egresses \
-  -H 'X-Admin-Token: <token>' \
+  -H "Authorization: Bearer $ADMIN_ACCESS" \
   -H 'content-type: application/json' \
   -d '{
     "name":"uae-1",

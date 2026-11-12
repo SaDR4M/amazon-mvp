@@ -72,11 +72,14 @@ TLS fingerprint was accepted by amazon.ae where default Python HTTP clients
 received Amazon's "automated access" page. If `curl` is also blocked on a
 proxy, that exit IP is flagged; rotate to another exit IP and wait for the cooldown.
 
-## Admin UI — Next.js (new)
+## Admin UI — Next.js
 
 The frontend is a separate repository at `../amazon-ae-admin`. It is a Next.js
-16 console with Overview, Proxies, Exit IPs, Usage, API access, and Block lab
-pages, and proxies `/api/*` to the FastAPI admin API on `:8000`.
+16 console with JWT sign-in, role-based navigation, Overview, API analytics,
+Users & tokens, Proxies, Exit IPs, Proxy usage, Block lab, plus personal
+Dashboard, Request history, and My tokens pages for every signed-in user. It
+proxies `/api/*` to the FastAPI admin API and `/auth/*` + `/v1/*` to the
+corresponding backend routes.
 
 ```bash
 cd ../amazon-ae-admin
@@ -90,9 +93,19 @@ Open:
 http://127.0.0.1:3000
 ```
 
-It binds to `127.0.0.1` by default. If `ADMIN_TOKEN` is set on the backend, the
-UI prompts for it. Light/dark themes are supported; the toggle is in the sidebar
-footer and mobile header.
+Sign in with an account created by an admin. For the first account, set
+`BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in the backend `.env`
+before starting it. The bootstrap user is created only when the email does not
+already exist.
+
+```bash
+BOOTSTRAP_ADMIN_EMAIL=admin@local
+BOOTSTRAP_ADMIN_PASSWORD='change-this-password'
+```
+
+The UI keeps access tokens in memory and refresh tokens in the HttpOnly
+`amazon_ae_refresh` cookie. Light/dark themes are supported; the toggle is in
+the sidebar footer and mobile header.
 
 Backend URL override:
 
@@ -123,9 +136,9 @@ The UI rewrites the YAML, so comments in the file are not preserved.
 
 Security:
 
-- If `ADMIN_TOKEN` is set, the UI asks for it and every admin API call needs
-  `X-Admin-Token`.
-- If `ADMIN_TOKEN` is empty, admin API access is allowed only from `127.0.0.1`.
+- The console requires an `admin` JWT. Admin API calls also accept
+  `X-Admin-Token` when `ADMIN_TOKEN` is set (for CLI scripts). There is no
+  unauthenticated loopback bypass.
 - The UI only accepts **local** `socks5h://`, `socks5://`, `http://`, or
   `https://` proxy ports. Remote proxy hosts are rejected unless
   `ALLOW_REMOTE_PROXY=true`.
@@ -315,21 +328,102 @@ GET  /v1/egresses                                 proxy health
 GET  /healthz                                     service stats
 ```
 
+### Authentication
+
+JWT authentication is the primary path. Access tokens are short-lived bearer
+tokens; refresh tokens rotate on every use.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /auth/token` | Machine login; returns access + refresh tokens in JSON |
+| `POST /auth/login` | Browser login; refresh token is set as an HttpOnly cookie |
+| `POST /auth/refresh` | Rotate the refresh token and issue a new access token |
+| `POST /auth/logout` | Revoke the current access token and refresh family |
+| `POST /auth/logout-all` | Revoke every token for the signed-in user |
+| `GET /auth/me` | Current JWT user and token metadata |
+| `GET /auth/tokens` | Current user's token metadata |
+| `POST /auth/tokens/{jti}/revoke` | Revoke one of the user's own tokens |
+
+Get a token pair:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"email":"user@example.com","password":"your-password"}'
+```
+
+Use the access token on every `/v1` request:
+
+```http
+Authorization: Bearer <access_token>
+```
+
+Refresh before or after the 15-minute access token expires:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/auth/refresh \
+  -H 'content-type: application/json' \
+  -d '{"refresh_token":"<refresh_token>"}'
+```
+
+Defaults: access token **15 minutes**, refresh token **7 days**. Change them with
+`ACCESS_TOKEN_MINUTES` and `REFRESH_TOKEN_DAYS`. Refresh tokens are single-use;
+reusing a rotated token revokes the whole token family. Logging out also adds
+the current access-token `jti` to a blacklist until its natural expiry.
+
+### RBAC and ABAC
+
+Both policies are enforced in the backend, not just the UI.
+
+**RBAC (role-based access control)** decides which route families a principal
+may use:
+
+- `user` — `/auth/*` for their own session and `/v1/*` for product data and
+  their own usage/history. Cannot call `/admin/api/*`.
+- `admin` — everything a user can do, plus `/admin/api/users`,
+  `/admin/api/tokens`, and `/admin/api/analytics/*`.
+
+The role is a signed JWT claim and is re-checked against the `users` table on
+every request, so changing a role or disabling an account takes effect
+immediately.
+
+**ABAC (attribute-based access control)** decides what a request may touch and
+how much it may consume:
+
+- **Subject attributes**: `active`, `role`, `daily_quota`, and the token's
+  `type` (`access` vs `refresh`) and `jti`.
+- **Resource attributes**: token ownership (`user_id`), event ownership
+  (`api_events.user_id`), and the resource being read (`/v1/me`,
+  `/v1/usage`, `/v1/history` always scope to the authenticated `user_id`).
+- **Action/environment attributes**: the requested route, the token's
+  revocation/blacklist state, and the user's request count for the current UTC
+  day.
+
+Examples: a user cannot read another user's tokens or history even if they know
+the ID; a disabled account is rejected on both access and refresh; an access
+token cannot be used at `/auth/refresh`; and a request over
+`daily_quota` returns `429`. Admin-only routes combine RBAC (role) with ABAC
+(active account and valid, unrevoked access token).
+
 ### Public API access
 
-`/v1` uses **per-client API keys** (`API_REQUIRE_KEY=true` by default). Create a
-client and key in the Next.js admin under **API access**, or with the admin API.
+`/v1` requires authentication (`API_REQUIRE_KEY=true` by default). JWT access
+tokens are preferred; legacy per-client API keys remain available while
+`LEGACY_API_KEYS_ENABLED=true`.
 
-- Send `X-API-Key: amz_...` or `Authorization: Bearer amz_...`.
-- Full key is shown once at creation.
-- Each client has a daily quota; usage and recent requests are tracked.
-- Clients can inspect themselves with `GET /v1/me` and `GET /v1/usage`.
-- Admins see all active clients and requests in **API access**.
+- Send `Authorization: Bearer <JWT>`.
+- Create users and inspect active tokens in the Next.js admin under
+  **Users & tokens**.
+- Each user has a daily quota; usage and recent requests are tracked per
+  `user_id`.
+- Users can inspect themselves with `GET /v1/me`, `GET /v1/usage`,
+  `GET /v1/usage/series`, and `GET /v1/history`.
+- Admins see all users, active tokens, and charts under **API analytics**.
 
-Full guide: [`docs/PUBLIC_API.md`](docs/PUBLIC_API.md), also served at
-`/public-api-guide`.
-
-The optional legacy `API_KEY` env var is still accepted as a single global key.
+Legacy clients can still send `X-API-Key: amz_...` or
+`Authorization: Bearer amz_...`. Disable the legacy path with
+`LEGACY_API_KEYS_ENABLED=false` once all clients have migrated. The optional
+global `API_KEY` env var is also still accepted.
 
 ## Behaviour and limits
 
@@ -397,7 +491,11 @@ app/
   parser/amazon.py     single-page parser + twister variant extraction
   fetchers/curl.py     egress pool, curl transport, pacing, cooldown, hot reload
   fetchers/mock.py     fixture-backed fetcher for tests
-  api_auth.py          per-client API key auth + quota
+  api_auth.py          JWT + legacy API key auth, quota enforcement
+  auth_deps.py          access/admin dependencies
+  auth_routes.py        login, refresh, logout, me, token listing
+  jwt_service.py        issue, verify, rotate and reuse detection
+  services/auth_store.py users, token families, access-token blacklist
   services/api_store.py clients, keys, event tracking
   services/            cache, jobs, product service, stats, usage, block-probe reader
 ../amazon-ae-admin/    Next.js admin console (separate repo)
@@ -413,6 +511,9 @@ tests/fixtures/        real product page + block page
 
 - Bind to `127.0.0.1` by default. The service accepts arbitrary user URLs, so the
   parser enforces an `amazon.ae` host allow-list and rejects embedded credentials.
+- Set a strong `JWT_SECRET` before exposing the API. Rotating it invalidates all
+  existing JWT sessions.
+- Set `AUTH_COOKIE_SECURE=true` when the frontend is served over HTTPS.
 - Proxy ports should listen on localhost only. Do not expose them publicly.
 - Do not commit `config/egresses.yaml` or `.env`; both are gitignored.
 - The VLESS URL pasted into the chat was **not** written to this project. Treat it

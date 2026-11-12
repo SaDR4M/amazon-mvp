@@ -55,7 +55,7 @@ def test_public_api_requires_key(tmp_path: Path) -> None:
     with TestClient(app) as client:
         response = client.get("/v1/me")
         assert response.status_code == 401
-        assert "Missing API key" in response.json()["detail"]
+        assert "Missing access token" in response.json()["detail"]
 
 
 def test_cors_preflight_allows_authorization(tmp_path: Path) -> None:
@@ -127,3 +127,56 @@ def test_daily_quota_is_enforced(tmp_path: Path) -> None:
         second = client.post("/v1/products/resolve", headers=api, json={"url": EXAMPLE})
         assert second.status_code == 429
         assert "quota" in second.json()["detail"].lower()
+
+
+def test_api_store_migrates_legacy_event_table(tmp_path: Path) -> None:
+    import sqlite3
+
+    from app.services.api_store import ApiStore
+    from app.services.auth_store import AuthStore
+
+    path = tmp_path / "api.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE api_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id TEXT NOT NULL,
+            key_id TEXT,
+            ts REAL NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            latency_ms INTEGER NOT NULL,
+            asin TEXT,
+            cache_hit INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO api_events
+            (client_id, key_id, ts, method, path, status, latency_ms, asin, cache_hit)
+        VALUES ('legacy', NULL, 1, 'GET', '/v1/me', 200, 10, NULL, 0);
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    # The app opens both stores on the same database; users is created by AuthStore.
+    AuthStore(path).close()
+
+    store = ApiStore(path)
+    try:
+        store.record_event(
+            user_id="usr_migrated",
+            client_id=None,
+            key_id=None,
+            method="GET",
+            path="/v1/egresses",
+            status=200,
+            latency_ms=5,
+            asin=None,
+            cache_hit=False,
+        )
+        events = store.recent_events_user("usr_migrated", 10)
+        assert len(events) == 1
+        assert events[0]["path"] == "/v1/egresses"
+    finally:
+        store.close()

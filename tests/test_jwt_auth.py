@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.fetchers.mock import MockFetcher
+from app.main import create_app
+
+FIXTURES = Path(__file__).parent / "fixtures"
+PRODUCT_FIXTURE = FIXTURES / "amazon_ae_product.html.gz"
+EXAMPLE = "https://www.amazon.ae/dp/B0CNT61VMZ"
+PASSWORD = "Password123!"
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        database_path=tmp_path / "cache.sqlite3",
+        usage_database_path=tmp_path / "usage.sqlite3",
+        api_database_path=tmp_path / "api.sqlite3",
+        block_probe_db_path=tmp_path / "block_probe.sqlite3",
+        egress_config_path=tmp_path / "egresses.yaml",
+        fetch_backend="mock",
+        api_require_key=True,
+        jwt_secret="test-jwt-secret",
+        wait_ms_default=2000,
+        wait_ms_max=5000,
+    )
+
+
+def _app(tmp_path: Path):
+    return create_app(settings=_settings(tmp_path), fetcher=MockFetcher(PRODUCT_FIXTURE))
+
+
+def _login(client: TestClient, email: str) -> str:
+    response = client.post("/auth/login", json={"email": email, "password": PASSWORD})
+    assert response.status_code == 200, response.text
+    return response.json()["access_token"]
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_login_refresh_me_and_logout_blacklist(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        app.state.auth_store.create_user(
+            email="user@test", name="User", password=PASSWORD, role="user"
+        )
+        access = _login(client, "user@test")
+        me = client.get("/auth/me", headers=_auth(access))
+        assert me.status_code == 200
+        assert me.json()["user"]["email"] == "user@test"
+
+        refreshed = client.post("/auth/refresh")
+        assert refreshed.status_code == 200
+        new_access = refreshed.json()["access_token"]
+        assert new_access != access
+
+        logged_out = client.post("/auth/logout", headers=_auth(new_access))
+        assert logged_out.status_code == 204
+        assert client.get("/auth/me", headers=_auth(new_access)).status_code == 401
+        assert client.post("/auth/refresh").status_code == 401
+
+
+def test_refresh_reuse_revokes_family(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        app.state.auth_store.create_user(
+            email="reuse@test", name="Reuse", password=PASSWORD, role="user"
+        )
+        _login(client, "reuse@test")
+        old_refresh = client.cookies.get("amazon_ae_refresh")
+        assert old_refresh
+
+        first = client.post("/auth/refresh", json={"refresh_token": old_refresh})
+        assert first.status_code == 200
+        new_access = first.json()["access_token"]
+
+        reused = client.post("/auth/refresh", json={"refresh_token": old_refresh})
+        assert reused.status_code == 401
+        assert client.get("/auth/me", headers=_auth(new_access)).status_code == 401
+
+
+def test_jwt_api_usage_abac_and_admin_analytics(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        app.state.auth_store.create_user(
+            email="admin@test", name="Admin", password=PASSWORD, role="admin"
+        )
+        app.state.auth_store.create_user(
+            email="api@test", name="API User", password=PASSWORD, role="user", daily_quota=10
+        )
+        user_access = _login(client, "api@test")
+        user_headers = _auth(user_access)
+
+        # RBAC: user cannot access admin APIs.
+        assert client.get("/admin/api/users", headers=user_headers).status_code == 403
+
+        resolved = client.post(
+            "/v1/products/resolve",
+            headers=user_headers,
+            json={"url": EXAMPLE, "refresh": True},
+        )
+        assert resolved.status_code == 200
+
+        me = client.get("/v1/me", headers=user_headers)
+        assert me.status_code == 200
+        assert me.json()["role"] == "user"
+        assert me.json()["used_today"] == 1
+
+        usage = client.get("/v1/usage", headers=user_headers)
+        assert usage.status_code == 200
+        assert usage.json()["summary"]["requests"] == 1
+        assert usage.json()["recent"][0]["path"] == "/v1/products/resolve"
+
+        history = client.get("/v1/history", headers=user_headers)
+        assert history.status_code == 200
+        assert len(history.json()["events"]) == 1
+
+        series = client.get("/v1/usage/series?bucket=hour", headers=user_headers)
+        assert series.status_code == 200
+        assert len(series.json()["points"]) == 24
+
+        admin_access = _login(client, "admin@test")
+        admin_headers = _auth(admin_access)
+        users = client.get("/admin/api/users", headers=admin_headers)
+        assert users.status_code == 200
+        assert any(user["email"] == "api@test" for user in users.json()["users"])
+
+        tokens = client.get("/admin/api/tokens?active_only=true", headers=admin_headers)
+        assert tokens.status_code == 200
+        assert len(tokens.json()["tokens"]) >= 2
+
+        analytics = client.get(
+            "/admin/api/analytics/usage?bucket=day", headers=admin_headers
+        )
+        assert analytics.status_code == 200
+        assert len(analytics.json()["points"]) == 30
+
+        summary = client.get("/admin/api/analytics/summary", headers=admin_headers)
+        assert summary.status_code == 200
+        assert summary.json()["users"] == 2
+
+
+def test_admin_can_revoke_user_access_token(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        app.state.auth_store.create_user(
+            email="admin2@test", name="Admin", password=PASSWORD, role="admin"
+        )
+        user = app.state.auth_store.create_user(
+            email="revoke@test", name="Revoke", password=PASSWORD, role="user"
+        )
+        user_access = _login(client, "revoke@test")
+        admin_access = _login(client, "admin2@test")
+
+        tokens = client.get(
+            f"/admin/api/users/{user['id']}/tokens", headers=_auth(admin_access)
+        ).json()["tokens"]
+        access_token = next(token for token in tokens if token["token_type"] == "access")
+        revoked = client.post(
+            f"/admin/api/tokens/{access_token['jti']}/revoke",
+            headers=_auth(admin_access),
+        )
+        assert revoked.status_code == 200
+        assert client.get("/auth/me", headers=_auth(user_access)).status_code == 401
+
+
+def test_quota_blocks_api_but_not_account_pages(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        app.state.auth_store.create_user(
+            email="quota@test", name="Quota", password=PASSWORD, role="user", daily_quota=1
+        )
+        access = _login(client, "quota@test")
+        headers = _auth(access)
+
+        assert client.get("/v1/egresses", headers=headers).status_code == 200
+        blocked = client.get("/v1/egresses", headers=headers)
+        assert blocked.status_code == 429
+        assert "Daily API quota exceeded" in blocked.json()["detail"]
+
+        # Account pages stay reachable so users can inspect their quota use.
+        assert client.get("/v1/me", headers=headers).status_code == 200
+        assert client.get("/v1/usage", headers=headers).status_code == 200
+        assert client.get("/v1/history", headers=headers).status_code == 200

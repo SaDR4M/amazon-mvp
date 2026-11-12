@@ -4,53 +4,117 @@ Base URL: `http://127.0.0.1:8000`
 
 Interactive schema: `/docs` · ReDoc: `/redoc` · OpenAPI: `/openapi.json`
 
-All public endpoints are under `/v1` and require a per-client API key.
+All public endpoints are under `/v1` and require authentication. JWT access
+tokens are the primary mechanism; legacy per-client API keys are still accepted
+while `LEGACY_API_KEYS_ENABLED=true`.
 
 ## Authentication
 
-Send the key in either header:
-
-```http
-X-API-Key: amz_xxxxxxxxxxxxxxxxxxxxxxxxx
-```
-
-or:
-
-```http
-Authorization: Bearer amz_xxxxxxxxxxxxxxxxxxxxxxxxx
-```
-
-Missing, invalid, revoked or inactive keys return `401`.
-A client over its daily quota returns `429`.
-
-The API sends CORS headers (`API_CORS_ORIGINS=*` by default), so browser clients
-can send `Authorization`/`X-API-Key` after a normal preflight.
-
-## Create a key
-
-Use the Next.js admin at `http://127.0.0.1:3000/api-access`:
-
-1. Create a client (name, email, daily quota).
-2. Click **New key**.
-3. Copy the full key — it is shown **only once**.
-
-Or use the admin API directly:
+### Get tokens (machine client)
 
 ```bash
-# create client
-curl -s -X POST http://127.0.0.1:8000/admin/api/clients \
-  -H 'X-Admin-Token: <ADMIN_TOKEN>' \
+curl -s -X POST http://127.0.0.1:8000/auth/token \
   -H 'content-type: application/json' \
-  -d '{"name":"Acme","email":"api@acme.test","daily_quota":1000}'
-
-# create key for that client
-curl -s -X POST http://127.0.0.1:8000/admin/api/clients/<client_id>/keys \
-  -H 'X-Admin-Token: <ADMIN_TOKEN>' \
-  -H 'content-type: application/json' \
-  -d '{"label":"production"}'
+  -d '{"email":"user@example.com","password":"your-password"}'
 ```
 
-The response contains `"key": "amz_..."` once. Store it securely.
+The response contains:
+
+```json
+{
+  "access_token": "<JWT>",
+  "refresh_token": "<JWT>",
+  "token_type": "bearer",
+  "expires_in": 900,
+  "user": {"id": "usr_...", "email": "user@example.com", "role": "user"}
+}
+```
+
+Send the access token on every `/v1` request:
+
+```http
+Authorization: Bearer <access_token>
+```
+
+Missing, invalid, expired, revoked, or blacklisted tokens return `401`. A user
+over their daily quota returns `429`.
+
+Access tokens live for **15 minutes** by default; refresh tokens live for
+**7 days**. Both are configurable with `ACCESS_TOKEN_MINUTES` and
+`REFRESH_TOKEN_DAYS`.
+
+### Refresh a token
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/auth/refresh \
+  -H 'content-type: application/json' \
+  -d '{"refresh_token":"<refresh_token>"}'
+```
+
+Refresh tokens are single-use. Each successful refresh revokes the old refresh
+token and issues a new pair. Reusing an already-rotated refresh token revokes the
+entire token family.
+
+### Browser clients
+
+`POST /auth/login` accepts the same credentials but returns only the access token
+and sets the refresh token as the HttpOnly cookie `amazon_ae_refresh` (default
+name). The Next.js console uses this flow and calls `/auth/refresh` on reload.
+
+### Logout and revocation
+
+```bash
+# revoke the current access token and refresh family
+curl -s -X POST http://127.0.0.1:8000/auth/logout \
+  -H "Authorization: Bearer $ACCESS" \
+  -H 'content-type: application/json' \
+  -d '{"refresh_token":"<refresh_token>"}'
+
+# revoke every session for the signed-in user
+curl -s -X POST http://127.0.0.1:8000/auth/logout-all \
+  -H "Authorization: Bearer $ACCESS"
+```
+
+Logging out blacklists the access-token `jti` until its natural expiry and
+revokes the refresh-token family. Raw JWTs are never stored; the admin UI only
+shows token metadata.
+
+## RBAC and ABAC
+
+- **RBAC**: `user` accounts can use `/v1` and their own `/auth` session data.
+  `admin` accounts can additionally use `/admin/api/*` for users, tokens, and
+  analytics.
+- **ABAC**: every request also checks account `active`, token `type`, token
+  revocation/blacklist state, ownership of the requested resource, and the
+  daily quota. Usage and history endpoints always scope to the authenticated
+  `user_id`.
+
+## Manage users
+
+Use the Next.js admin at `http://127.0.0.1:3000/users`, or the admin API with an
+admin JWT:
+
+```bash
+# sign in as an admin
+ADMIN_ACCESS=$(curl -s -X POST http://127.0.0.1:8000/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"email":"admin@local","password":"..."}' | jq -r .access_token)
+
+# create a user
+curl -s -X POST http://127.0.0.1:8000/admin/api/users \
+  -H "Authorization: Bearer $ADMIN_ACCESS" \
+  -H 'content-type: application/json' \
+  -d '{"email":"api@acme.test","name":"Acme","password":"change-me-now","role":"user","daily_quota":1000}'
+
+# inspect active tokens
+curl -s 'http://127.0.0.1:8000/admin/api/tokens?active_only=true' \
+  -H "Authorization: Bearer $ADMIN_ACCESS"
+```
+
+Legacy API keys can still be created under the same admin API:
+`POST /admin/api/clients` then `POST /admin/api/clients/{id}/keys`. Send them as
+`X-API-Key: amz_...` or `Authorization: Bearer amz_...`. The full key is shown
+once at creation.
 
 ## Endpoints
 
@@ -60,7 +124,7 @@ Fetch one Amazon.ae page and return the selected variant plus variant options.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
-  -H 'X-API-Key: amz_...' \
+  -H "Authorization: Bearer $ACCESS" \
   -H 'content-type: application/json' \
   -d '{
     "url":"https://www.amazon.ae/dp/B0CNT61VMZ",
@@ -93,26 +157,31 @@ Queue up to 50 URLs:
 {"urls":["https://www.amazon.ae/dp/B0CNT61VMZ"]}
 ```
 
-### GET `/v1/me`
+### Account endpoints
 
-Current client, key prefix, daily quota, requests used today, 1-day and 7-day usage.
-
-### GET `/v1/usage?days=7`
-
-Current client usage summary and its 50 most recent API requests.
+| Endpoint | Returns |
+| --- | --- |
+| `GET /v1/me` | User, role, quota, usage today and 7-day summary |
+| `GET /v1/usage?days=7` | Usage summary and 50 recent requests |
+| `GET /v1/usage/series?bucket=hour\|day\|month` | Chart-ready timeseries |
+| `GET /v1/history?limit=100` | Recent request history |
+| `GET /auth/me` | JWT user and current token metadata |
+| `GET /auth/tokens` | Current user's access/refresh token metadata |
+| `POST /auth/tokens/{jti}/revoke` | Revoke one of the user's own tokens |
 
 Example:
 
 ```bash
-curl -s http://127.0.0.1:8000/v1/me -H 'X-API-Key: amz_...'
-curl -s 'http://127.0.0.1:8000/v1/usage?days=7' -H 'X-API-Key: amz_...'
+curl -s http://127.0.0.1:8000/v1/me -H "Authorization: Bearer $ACCESS"
+curl -s 'http://127.0.0.1:8000/v1/usage?days=7' -H "Authorization: Bearer $ACCESS"
 ```
 
 ## Quotas
 
-- Daily quota is per client (`daily_quota`, default `1000`).
-- Quota counts product, job and import requests for the current UTC day.
-- `/v1/me` and `/v1/usage` do not consume quota.
+- Daily quota is per user (`daily_quota`, default `1000`).
+- Quota counts authenticated `/v1` requests for the current UTC day.
+- `/v1/me`, `/v1/usage`, `/v1/usage/series`, and `/v1/history` do not consume
+  quota.
 - Amazon fetch pacing is still applied per exit IP; a large quota does not
   bypass the proxy pool limits.
 
@@ -120,14 +189,15 @@ curl -s 'http://127.0.0.1:8000/v1/usage?days=7' -H 'X-API-Key: amz_...'
 
 ```json
 {
-  "detail": "Missing API key. Send X-API-Key or Authorization: Bearer <key>."
+  "detail": "Missing access token. Send Authorization: Bearer <JWT> or a legacy API key."
 }
 ```
 
 | Status | Meaning |
 |---|---|
-| `401` | Missing/invalid/revoked/inactive API key |
-| `404` | Product or job not found |
+| `401` | Missing/invalid/expired/revoked token |
+| `403` | Authenticated but not allowed (for example, non-admin on an admin route) |
+| `404` | Product, job, or token not found |
 | `422` | Invalid URL/body |
 | `429` | Daily quota exceeded |
 | `502` | Amazon fetch/parse error |
@@ -139,5 +209,5 @@ curl -s 'http://127.0.0.1:8000/v1/usage?days=7' -H 'X-API-Key: amz_...'
 - Only `amazon.ae` URLs are supported.
 - Responses are cached for 10 minutes; repeated requests can be much faster.
 - Job results are held in memory for one hour.
-- Keep API keys private; revoke a key immediately if it leaks.
-- Usage events are visible to admins in **API access** in the Next.js admin.
+- Keep refresh tokens and legacy API keys private; revoke immediately if leaked.
+- Usage, active tokens, and charts are visible to admins in the Next.js console.

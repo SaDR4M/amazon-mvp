@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import secrets
+import sqlite3
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
+from app.auth_deps import extract_bearer
 from app.egress_config import EgressConfig
+from app.jwt_service import TokenError, verify_access
 from app.errors import ConfigValidationError, NotImplementedFeatureError
 from app.models import (
     ApiClientCreate,
@@ -13,29 +17,45 @@ from app.models import (
     EgressCreate,
     EgressTestResult,
     EgressUpdate,
+    PasswordUpdate,
+    UserCreate,
+    UserUpdate,
 )
 
 router = APIRouter(prefix="/admin", tags=["admin"])
-
-LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 async def require_admin(
     request: Request,
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    authorization: str | None = Header(default=None),
 ) -> None:
     settings = request.app.state.settings
-    expected = settings.admin_token
-    if expected:
-        if not x_admin_token or not secrets.compare_digest(x_admin_token, expected):
-            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Token")
+    token = extract_bearer(authorization)
+    if token:
+        try:
+            user, payload = verify_access(token, settings, request.app.state.auth_store)
+        except TokenError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail=str(exc),
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        if user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="Admin role required")
+        request.state.admin_user = user
+        request.state.admin_payload = payload
         return
-    client = request.client.host if request.client else ""
-    if client not in LOOPBACK_HOSTS:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin API is local-only. Set ADMIN_TOKEN to enable remote admin.",
-        )
+
+    # Legacy admin token for CLI scripts. The Next.js console always uses a JWT.
+    expected = settings.admin_token
+    if expected and x_admin_token and secrets.compare_digest(x_admin_token, expected):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="Missing or invalid admin credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _fetcher(request: Request):
@@ -48,6 +68,17 @@ def _usage(request: Request):
 
 def _api_store(request: Request):
     return request.app.state.api_store
+
+
+def _auth_store(request: Request):
+    return request.app.state.auth_store
+
+
+def _token_expiry(token: dict) -> float:
+    try:
+        return datetime.fromisoformat(token["expires_at"]).timestamp()
+    except Exception:
+        return 0.0
 
 
 @router.get("/api/overview", dependencies=[Depends(require_admin)])
@@ -257,4 +288,130 @@ async def api_overview(request: Request):
         "today": store.admin_summary(1),
         "seven_days": store.admin_summary(7),
         "clients": store.list_clients(),
+    }
+
+
+# ---------- JWT users and tokens ----------
+
+
+@router.get("/api/users", dependencies=[Depends(require_admin)])
+async def list_users(request: Request):
+    auth = _auth_store(request)
+    api = _api_store(request)
+    result = []
+    for user in auth.list_users():
+        tokens = auth.list_tokens(user["id"])
+        result.append(
+            {
+                **user,
+                "tokens": tokens,
+                "token_count": len(tokens),
+                "active_tokens": sum(1 for token in tokens if token["active"]),
+                "usage_today": api.usage_summary_user(user["id"], 1),
+                "usage_7d": api.usage_summary_user(user["id"], 7),
+            }
+        )
+    return {"users": result}
+
+
+@router.post("/api/users", dependencies=[Depends(require_admin)])
+async def create_user(payload: UserCreate, request: Request):
+    try:
+        user = _auth_store(request).create_user(
+            email=payload.email,
+            name=payload.name,
+            password=payload.password,
+            role=payload.role,
+            daily_quota=payload.daily_quota,
+            active=payload.active,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
+    return user
+
+
+@router.patch("/api/users/{user_id}", dependencies=[Depends(require_admin)])
+async def update_user(user_id: str, payload: UserUpdate, request: Request):
+    patch = payload.model_dump(exclude_unset=True)
+    if not patch:
+        raise HTTPException(status_code=422, detail="No fields to update")
+    updated = _auth_store(request).update_user(user_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return updated
+
+
+@router.post("/api/users/{user_id}/password", dependencies=[Depends(require_admin)])
+async def set_user_password(user_id: str, payload: PasswordUpdate, request: Request):
+    if _auth_store(request).get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _auth_store(request).set_password(user_id, payload.password)
+    _auth_store(request).revoke_user_tokens(user_id)
+    return {"updated": user_id, "sessions_revoked": True}
+
+
+@router.get("/api/users/{user_id}/tokens", dependencies=[Depends(require_admin)])
+async def user_tokens(user_id: str, request: Request):
+    auth = _auth_store(request)
+    if auth.get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"tokens": auth.list_tokens(user_id)}
+
+
+@router.get("/api/tokens", dependencies=[Depends(require_admin)])
+async def all_tokens(
+    request: Request,
+    user_id: str | None = Query(default=None),
+    active_only: bool = Query(default=True),
+):
+    return {"tokens": _auth_store(request).list_tokens(user_id, active_only=active_only)}
+
+
+@router.post("/api/tokens/{jti}/revoke", dependencies=[Depends(require_admin)])
+async def revoke_token(jti: str, request: Request):
+    auth = _auth_store(request)
+    token = auth.get_token(jti)
+    if token is None:
+        raise HTTPException(status_code=404, detail="Token not found")
+    if token["token_type"] == "access":
+        auth.blacklist_access(jti, token["user_id"], _token_expiry(token), "admin_revoke")
+    auth.revoke_token(jti)
+    return {"revoked": jti}
+
+
+@router.post("/api/users/{user_id}/tokens/revoke-all", dependencies=[Depends(require_admin)])
+async def revoke_user_tokens(user_id: str, request: Request):
+    auth = _auth_store(request)
+    if auth.get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    for token in auth.list_tokens(user_id, active_only=True):
+        if token["token_type"] == "access":
+            auth.blacklist_access(token["jti"], user_id, _token_expiry(token), "admin_revoke_all")
+    count = auth.revoke_user_tokens(user_id)
+    return {"revoked": count, "user_id": user_id}
+
+
+@router.get("/api/analytics/usage", dependencies=[Depends(require_admin)])
+async def analytics_usage(
+    request: Request,
+    bucket: str = Query(default="hour", pattern="^(hour|day|month)$"),
+    user_id: str | None = Query(default=None),
+):
+    return _api_store(request).usage_series(bucket=bucket, user_id=user_id)
+
+
+@router.get("/api/analytics/summary", dependencies=[Depends(require_admin)])
+async def analytics_summary(request: Request):
+    auth = _auth_store(request)
+    api = _api_store(request)
+    users = auth.list_users()
+    tokens = auth.list_tokens(active_only=True)
+    return {
+        "users": len(users),
+        "active_users": sum(1 for user in users if user["active"]),
+        "active_tokens": len(tokens),
+        "active_access_tokens": sum(1 for token in tokens if token["token_type"] == "access"),
+        "active_refresh_tokens": sum(1 for token in tokens if token["token_type"] == "refresh"),
+        "usage_today": api.admin_summary(1),
+        "usage_7d": api.admin_summary(7),
     }

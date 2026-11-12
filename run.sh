@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 if [[ ! -x .venv/bin/uvicorn ]]; then
   echo "Missing .venv. Create it with:"
   echo "  python3.13 -m venv .venv"
-  echo "  .venv/bin/pip install fastapi 'uvicorn[standard]' pydantic-settings beautifulsoup4 pyyaml httpx pytest pytest-asyncio"
+  echo "  .venv/bin/pip install -e '.[dev]'"
   exit 1
 fi
 

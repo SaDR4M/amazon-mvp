@@ -65,7 +65,8 @@ class ApiStore:
             );
             CREATE TABLE IF NOT EXISTS api_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                client_id TEXT NOT NULL,
+                client_id TEXT,
+                user_id TEXT,
                 key_id TEXT,
                 ts REAL NOT NULL,
                 method TEXT NOT NULL,
@@ -80,6 +81,48 @@ class ApiStore:
             CREATE INDEX IF NOT EXISTS idx_api_events_ts ON api_events(ts);
             """
         )
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(api_events)")}
+        if "client_id" in columns:
+            client_info = next(
+                row for row in self._connection.execute("PRAGMA table_info(api_events)")
+                if row[1] == "client_id"
+            )
+            if client_info[3]:  # NOT NULL on legacy databases; JWT events have no client_id.
+                self._connection.executescript(
+                    """
+                    ALTER TABLE api_events RENAME TO api_events_old;
+                    CREATE TABLE api_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        client_id TEXT,
+                        user_id TEXT,
+                        key_id TEXT,
+                        ts REAL NOT NULL,
+                        method TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        status INTEGER NOT NULL,
+                        latency_ms INTEGER NOT NULL,
+                        asin TEXT,
+                        cache_hit INTEGER NOT NULL DEFAULT 0
+                    );
+                    INSERT INTO api_events
+                        (id, client_id, user_id, key_id, ts, method, path, status,
+                         latency_ms, asin, cache_hit)
+                    SELECT id, client_id, NULL, key_id, ts, method, path, status,
+                           latency_ms, asin, cache_hit
+                    FROM api_events_old;
+                    DROP TABLE api_events_old;
+                    """
+                )
+                columns = {row[1] for row in self._connection.execute("PRAGMA table_info(api_events)")}
+        if "user_id" not in columns:
+            self._connection.execute("ALTER TABLE api_events ADD COLUMN user_id TEXT")
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_api_events_client_ts ON api_events(client_id, ts)"
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_api_events_user_ts ON api_events(user_id, ts)"
+        )
+        self._connection.execute("CREATE INDEX IF NOT EXISTS idx_api_events_ts ON api_events(ts)")
         self._connection.commit()
 
     # ---------- clients ----------
@@ -258,10 +301,19 @@ class ApiStore:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def count_events_today_user(self, user_id: str) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM api_events WHERE user_id = ? AND ts >= ?",
+                (user_id, _start_of_today()),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
     def record_event(
         self,
         *,
-        client_id: str,
+        client_id: str | None = None,
+        user_id: str | None = None,
         key_id: str | None,
         method: str,
         path: str,
@@ -274,10 +326,21 @@ class ApiStore:
             self._connection.execute(
                 """
                 INSERT INTO api_events
-                    (client_id, key_id, ts, method, path, status, latency_ms, asin, cache_hit)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (client_id, user_id, key_id, ts, method, path, status, latency_ms, asin, cache_hit)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (client_id, key_id, time.time(), method, path, status, latency_ms, asin, 1 if cache_hit else 0),
+                (
+                    client_id,
+                    user_id,
+                    key_id,
+                    time.time(),
+                    method,
+                    path,
+                    status,
+                    latency_ms,
+                    asin,
+                    1 if cache_hit else 0,
+                ),
             )
             self._connection.commit()
 
@@ -315,19 +378,24 @@ class ApiStore:
             if client_id:
                 rows = self._connection.execute(
                     """
-                    SELECT e.ts, e.client_id, c.name, e.method, e.path, e.status,
-                           e.latency_ms, e.asin, e.cache_hit, e.key_id
-                    FROM api_events e LEFT JOIN api_clients c ON c.id = e.client_id
-                    WHERE e.client_id = ? ORDER BY e.ts DESC LIMIT ?
+                    SELECT e.ts, e.client_id, e.user_id, COALESCE(u.name, c.name, e.client_id, e.user_id),
+                           e.method, e.path, e.status, e.latency_ms, e.asin, e.cache_hit, e.key_id
+                    FROM api_events e
+                    LEFT JOIN api_clients c ON c.id = e.client_id
+                    LEFT JOIN users u ON u.id = e.user_id
+                    WHERE e.client_id = ? OR e.user_id = ?
+                    ORDER BY e.ts DESC LIMIT ?
                     """,
-                    (client_id, limit),
+                    (client_id, client_id, limit),
                 ).fetchall()
             else:
                 rows = self._connection.execute(
                     """
-                    SELECT e.ts, e.client_id, c.name, e.method, e.path, e.status,
-                           e.latency_ms, e.asin, e.cache_hit, e.key_id
-                    FROM api_events e LEFT JOIN api_clients c ON c.id = e.client_id
+                    SELECT e.ts, e.client_id, e.user_id, COALESCE(u.name, c.name, e.client_id, e.user_id),
+                           e.method, e.path, e.status, e.latency_ms, e.asin, e.cache_hit, e.key_id
+                    FROM api_events e
+                    LEFT JOIN api_clients c ON c.id = e.client_id
+                    LEFT JOIN users u ON u.id = e.user_id
                     ORDER BY e.ts DESC LIMIT ?
                     """,
                     (limit,),
@@ -336,17 +404,136 @@ class ApiStore:
             {
                 "at": _iso(row[0]),
                 "client_id": row[1],
-                "client_name": row[2] or row[1],
+                "user_id": row[2],
+                "client_name": row[3] or row[1] or row[2],
+                "method": row[4],
+                "path": row[5],
+                "status": row[6],
+                "latency_ms": row[7],
+                "asin": row[8],
+                "cache_hit": bool(row[9]),
+                "key_id": row[10],
+            }
+            for row in rows
+        ]
+
+    def recent_events_user(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT e.ts, e.user_id, COALESCE(u.name, e.user_id), e.method, e.path,
+                       e.status, e.latency_ms, e.asin, e.cache_hit
+                FROM api_events e LEFT JOIN users u ON u.id = e.user_id
+                WHERE e.user_id = ? ORDER BY e.ts DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [
+            {
+                "at": _iso(row[0]),
+                "user_id": row[1],
+                "client_name": row[2],
                 "method": row[3],
                 "path": row[4],
                 "status": row[5],
                 "latency_ms": row[6],
                 "asin": row[7],
                 "cache_hit": bool(row[8]),
-                "key_id": row[9],
             }
             for row in rows
         ]
+
+    def usage_summary_user(self, user_id: str, days: int = 7) -> dict[str, Any]:
+        days = max(1, min(int(days), 90))
+        start = _start_of_window(days)
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT COUNT(*),
+                       SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
+                       SUM(cache_hit), MAX(ts)
+                FROM api_events WHERE user_id = ? AND ts >= ?
+                """,
+                (user_id, start),
+            ).fetchone()
+        requests = int(row[0] or 0)
+        successes = int(row[1] or 0)
+        return {
+            "days": days,
+            "requests": requests,
+            "successes": successes,
+            "errors": int(row[2] or 0),
+            "cache_hits": int(row[3] or 0),
+            "success_rate": round(successes / requests, 4) if requests else None,
+            "last_request_at": _iso(row[4]),
+        }
+
+    def usage_series(self, bucket: str = "hour", user_id: str | None = None) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        if bucket == "hour":
+            start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
+            fmt = "%Y-%m-%dT%H:00:00Z"
+            labels = [
+                (start + timedelta(hours=i)).strftime(fmt) for i in range(24)
+            ]
+        elif bucket == "month":
+            start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            for _ in range(11):
+                start = (start - timedelta(days=1)).replace(day=1)
+            fmt = "%Y-%m"
+            labels = []
+            cursor = start
+            for _ in range(12):
+                labels.append(cursor.strftime(fmt))
+                if cursor.month == 12:
+                    cursor = cursor.replace(year=cursor.year + 1, month=1)
+                else:
+                    cursor = cursor.replace(month=cursor.month + 1)
+        else:
+            start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=29)
+            fmt = "%Y-%m-%d"
+            labels = [
+                (start + timedelta(days=i)).strftime(fmt) for i in range(30)
+            ]
+
+        where = "ts >= ?"
+        params: list[Any] = [start.timestamp()]
+        if user_id:
+            where += " AND user_id = ?"
+            params.append(user_id)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                SELECT strftime('{fmt}', ts, 'unixepoch') AS bucket,
+                       COUNT(*),
+                       SUM(CASE WHEN status < 400 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),
+                       SUM(cache_hit)
+                FROM api_events WHERE {where}
+                GROUP BY bucket ORDER BY bucket
+                """,
+                tuple(params),
+            ).fetchall()
+        by_label = {
+            row[0]: {
+                "label": row[0],
+                "requests": int(row[1] or 0),
+                "successes": int(row[2] or 0),
+                "errors": int(row[3] or 0),
+                "cache_hits": int(row[4] or 0),
+            }
+            for row in rows
+        }
+        points = [
+            by_label.get(
+                label,
+                {"label": label, "requests": 0, "successes": 0, "errors": 0, "cache_hits": 0},
+            )
+            for label in labels
+        ]
+        return {"bucket": bucket, "points": points}
 
     def admin_summary(self, days: int = 7) -> dict[str, Any]:
         days = max(1, min(int(days), 90))

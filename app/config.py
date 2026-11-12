@@ -49,6 +49,19 @@ class Settings(BaseSettings):
     api_key: str | None = None
     api_require_key: bool = True
     api_cors_origins: str = "*"
+    legacy_api_keys_enabled: bool = True
+
+    jwt_secret: str = "dev-only-change-me"
+    jwt_algorithm: str = "HS256"
+    jwt_issuer: str = "amazon-ae-api"
+    jwt_audience: str = "amazon-ae-clients"
+    access_token_minutes: int = 15
+    refresh_token_days: int = 7
+    auth_cookie_name: str = "amazon_ae_refresh"
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: str = "lax"
+    bootstrap_admin_email: str | None = None
+    bootstrap_admin_password: str | None = None
 
     admin_token: str | None = None
     admin_test_url: str = "https://www.amazon.ae/dp/B0CNT61VMZ"
