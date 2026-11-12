@@ -30,11 +30,15 @@ The response contains:
 }
 ```
 
-Send the access token on every `/v1` request:
+Send the **access token** on every `/v1` request:
 
 ```http
 Authorization: Bearer <access_token>
 ```
+
+Do not send the `refresh_token` to `/v1`; it is only valid at
+`POST /auth/refresh`. Do not paste a JWT into the legacy `X-API-Key` header;
+that header is only for `amz_...` keys.
 
 Missing, invalid, expired, revoked, or blacklisted tokens return `401`. A user
 over their daily quota returns `429`.
@@ -42,6 +46,14 @@ over their daily quota returns `429`.
 Access tokens live for **15 minutes** by default; refresh tokens live for
 **7 days**. Both are configurable with `ACCESS_TOKEN_MINUTES` and
 `REFRESH_TOKEN_DAYS`.
+
+### Authorizing in Swagger UI
+
+Open `http://127.0.0.1:8000/docs`, click **Authorize**, and choose
+**HTTPBearer** for a JWT. Paste only the `access_token` value; Swagger adds the
+`Bearer ` prefix. Use **LegacyApiKey** only for legacy `X-API-Key: amz_...`
+credentials. If you use the per-operation `authorization` header field instead,
+enter the full value: `Bearer <access_token>`.
 
 ### Refresh a token
 
@@ -145,16 +157,29 @@ curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
 
 Poll an async fetch job.
 
+```bash
+curl -s "http://127.0.0.1:8000/v1/jobs/$JOB_ID" \
+  -H "Authorization: Bearer $ACCESS" | jq
+```
+
 ### GET `/v1/products/{asin}?marketplace=amazon.ae`
 
 Return a cached product by ASIN. `404` if not cached.
+
+```bash
+curl -s "http://127.0.0.1:8000/v1/products/B0CNT61VMZ?marketplace=amazon.ae" \
+  -H "Authorization: Bearer $ACCESS" | jq
+```
 
 ### POST `/v1/products/import`
 
 Queue up to 50 URLs:
 
-```json
-{"urls":["https://www.amazon.ae/dp/B0CNT61VMZ"]}
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/products/import \
+  -H "Authorization: Bearer $ACCESS" \
+  -H 'content-type: application/json' \
+  -d '{"urls":["https://www.amazon.ae/dp/B0CNT61VMZ"]}' | jq
 ```
 
 ### Account endpoints
@@ -203,6 +228,18 @@ curl -s 'http://127.0.0.1:8000/v1/usage?days=7' -H "Authorization: Bearer $ACCES
 | `502` | Amazon fetch/parse error |
 | `503` | All exit IPs cooling/retired |
 | `504` | Upstream timeout |
+
+### Authentication troubleshooting
+
+| Error detail | Cause | Fix |
+|---|---|---|
+| `Invalid, revoked, or inactive API key` | A JWT was sent in `X-API-Key`, or a legacy key is revoked/disabled. | Send the JWT as `Authorization: Bearer <access_token>`. |
+| `Missing access token...` | No `Authorization` header, or the `Bearer ` scheme is missing. | Use `Authorization: Bearer <access_token>`. |
+| `Invalid token` | Malformed token: quotes, an extra `Bearer ` prefix, a truncated copy, or a token signed with a different `JWT_SECRET` after a restart. | Copy only the JWT value; restart with the same `JWT_SECRET`; get a fresh token. |
+| `Token expired` | The access token is older than `ACCESS_TOKEN_MINUTES`. | Call `POST /auth/refresh` and use the new `access_token`. |
+| `Expected access token` | A refresh token was sent to `/v1`. | Use the `access_token` from the token pair, not the `refresh_token`. |
+| `User is inactive or missing` | The account was disabled or deleted. | Ask an admin to reactivate the user or create a new one. |
+| `Missing or invalid admin credentials` | A JWT was sent in `X-Admin-Token`. | Send admin JWTs as `Authorization: Bearer <access_token>`. |
 
 ## Notes
 

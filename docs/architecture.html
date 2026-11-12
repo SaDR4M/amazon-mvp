@@ -389,7 +389,7 @@
         <small><span class="mono">POST /v1/products/resolve</span> with an Amazon.ae URL</small>
       </div>
       <div class="v-arrow">↓</div>
-      <div class="hint">JSON over HTTP · optional <span class="mono">X-API-Key</span></div>
+      <div class="hint">JSON over HTTP · <span class="mono">Authorization: Bearer &lt;JWT&gt;</span> (legacy <span class="mono">X-API-Key</span> supported)</div>
     </div>
 
     <div class="arch">
@@ -398,7 +398,7 @@
         <div class="node teal">
           <div class="kicker">FastAPI service</div>
           <strong>API + validation + routing</strong>
-          <small>URL → ASIN · marketplace allow-list · API key · long-poll until <span class="mono">wait_ms</span></small>
+          <small>URL → ASIN · marketplace allow-list · JWT auth + quota · long-poll until <span class="mono">wait_ms</span></small>
           <div class="chips">
             <span class="pill green">200 / 202</span>
             <span class="pill">X-Cache</span>
@@ -613,17 +613,19 @@
 
   <section id="api">
     <h2>API surface</h2>
-    <p class="sub">Product API: seven routes; the resolver is the only one that talks to Amazon. Admin UI/API is separate and can trigger one test fetch.</p>
+    <p class="sub">Product and account API; every <span class="mono">/v1</span> route requires a JWT bearer token. The resolver is the only route that talks to Amazon. Admin UI/API is separate and can trigger one test fetch.</p>
     <div class="card">
       <table>
         <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
         <tbody>
+          <tr><td><span class="pill green">POST</span></td><td><code>/auth/token</code></td><td>Machine login; returns access + refresh tokens</td></tr>
           <tr><td><span class="pill green">POST</span></td><td><code>/v1/products/resolve</code></td><td>Fetch one product page; 200 or 202 job</td></tr>
           <tr><td><span class="pill">GET</span></td><td><code>/v1/jobs/{job_id}</code></td><td>Poll async job status/result</td></tr>
           <tr><td><span class="pill">GET</span></td><td><code>/v1/products/{asin}</code></td><td>Cached product by ASIN</td></tr>
           <tr><td><span class="pill green">POST</span></td><td><code>/v1/products/import</code></td><td>Queue up to 50 URLs</td></tr>
           <tr><td><span class="pill">GET</span></td><td><code>/v1/egresses</code></td><td>Egress health, cooldown, counters</td></tr>
-          <tr><td><span class="pill">GET</span></td><td><code>/healthz</code></td><td>Service health and stats</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/v1/me</code></td><td>Current user, role, quota and usage</td></tr>
+          <tr><td><span class="pill">GET</span></td><td><code>/healthz</code></td><td>Service health and stats (public)</td></tr>
           <tr><td><span class="pill">GET</span></td><td><code>/</code></td><td>Service info</td></tr>
         </tbody>
       </table>

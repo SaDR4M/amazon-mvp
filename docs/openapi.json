@@ -52,33 +52,258 @@
         }
       }
     },
-    "/v1/me": {
-      "get": {
+    "/auth/login": {
+      "post": {
         "tags": [
-          "account"
+          "auth"
         ],
-        "summary": "Current API client and quota",
-        "operationId": "me_v1_me_get",
+        "summary": "Browser login (refresh token in HttpOnly cookie)",
+        "operationId": "login_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/token": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "API login (access + refresh in JSON)",
+        "operationId": "token_login_auth_token_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/refresh": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Rotate refresh token and issue a new access token",
+        "operationId": "refresh_auth_refresh_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RefreshRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke current access and refresh session",
+        "operationId": "logout_auth_logout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RefreshRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout-all": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke all tokens for the current user",
+        "operationId": "logout_all_auth_logout_all_post",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          }
+        },
         "security": [
           {
-            "APIKeyHeader": []
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Current JWT user",
+        "operationId": "me_auth_me_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/auth/tokens": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Current user's access and refresh tokens",
+        "operationId": "my_tokens_auth_tokens_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/auth/tokens/{jti}/revoke": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke one of the current user's tokens",
+        "operationId": "revoke_my_token_auth_tokens__jti__revoke_post",
+        "security": [
+          {
+            "HTTPBearer": []
           }
         ],
         "parameters": [
           {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
+            "name": "jti",
+            "in": "path",
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
+              "type": "string",
+              "title": "Jti"
             }
           }
         ],
@@ -104,16 +329,46 @@
         }
       }
     },
+    "/v1/me": {
+      "get": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Current user/client and quota",
+        "operationId": "me_v1_me_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
+          }
+        ]
+      }
+    },
     "/v1/usage": {
       "get": {
         "tags": [
           "account"
         ],
-        "summary": "Current API client usage and recent requests",
+        "summary": "Current user/client usage and recent requests",
         "operationId": "my_usage_v1_usage_get",
         "security": [
           {
-            "APIKeyHeader": []
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
           }
         ],
         "parameters": [
@@ -128,21 +383,106 @@
               "default": 7,
               "title": "Days"
             }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/usage/series": {
+      "get": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Usage timeseries for charts",
+        "operationId": "my_usage_series_v1_usage_series_get",
+        "security": [
+          {
+            "HTTPBearer": []
           },
           {
-            "name": "authorization",
-            "in": "header",
+            "LegacyApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
             "required": false,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
+              "type": "string",
+              "pattern": "^(hour|day|month)$",
+              "default": "hour",
+              "title": "Bucket"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
-              ],
-              "title": "Authorization"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history": {
+      "get": {
+        "tags": [
+          "account"
+        ],
+        "summary": "Recent API request history",
+        "operationId": "my_history_v1_history_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
             }
           }
         ],
@@ -175,29 +515,6 @@
         ],
         "summary": "List egress health, cooldown and request counts",
         "operationId": "egresses_v1_egresses_get",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -208,18 +525,16 @@
                 }
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
+          }
+        ]
       }
     },
     "/v1/products/resolve": {
@@ -230,38 +545,15 @@
         "summary": "Resolve an Amazon.ae product/variant URL",
         "description": "Validates the URL, extracts the ASIN, and fetches exactly one product page. Returns 200 when the fetch finishes within `wait_ms`; otherwise returns 202 with a `job_id` that can be polled via `/v1/jobs/{job_id}`.\n\nSet `wait_ms=0` to always return a job immediately. `enrich_variants=true` is not implemented and returns 501.",
         "operationId": "resolve_product_v1_products_resolve_post",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ResolveRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -296,7 +588,15 @@
           "504": {
             "description": "Upstream fetch timed out."
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
+          }
+        ]
       }
     },
     "/v1/jobs/{job_id}": {
@@ -308,7 +608,10 @@
         "operationId": "get_job_v1_jobs__job_id__get",
         "security": [
           {
-            "APIKeyHeader": []
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
           }
         ],
         "parameters": [
@@ -319,22 +622,6 @@
             "schema": {
               "type": "string",
               "title": "Job Id"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
             }
           }
         ],
@@ -374,7 +661,10 @@
         "operationId": "get_product_v1_products__asin__get",
         "security": [
           {
-            "APIKeyHeader": []
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
           }
         ],
         "parameters": [
@@ -398,22 +688,6 @@
               "title": "Marketplace"
             },
             "description": "Only amazon.ae is supported."
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
           }
         ],
         "responses": {
@@ -451,38 +725,15 @@
         "summary": "Queue multiple product URLs",
         "description": "Validates and queues up to 50 Amazon.ae URLs. Poll each job via `/v1/jobs/{job_id}`.",
         "operationId": "import_products_v1_products_import_post",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ImportRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "202": {
@@ -498,7 +749,15 @@
           "422": {
             "description": "One or more URLs are invalid/unsupported."
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "LegacyApiKey": []
+          }
+        ]
       }
     },
     "/admin/api/overview": {
@@ -508,24 +767,6 @@
         ],
         "summary": "Overview",
         "operationId": "overview_admin_api_overview_get",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -534,18 +775,16 @@
                 "schema": {}
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     },
     "/admin/api/egresses": {
@@ -555,24 +794,6 @@
         ],
         "summary": "List Egresses",
         "operationId": "list_egresses_admin_api_egresses_get",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -581,18 +802,16 @@
                 "schema": {}
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -600,33 +819,15 @@
         ],
         "summary": "Create Egress",
         "operationId": "create_egress_admin_api_egresses_post",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EgressCreate"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -647,7 +848,15 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     },
     "/admin/api/egresses/{name}": {
@@ -657,6 +866,14 @@
         ],
         "summary": "Update Egress",
         "operationId": "update_egress_admin_api_egresses__name__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "name",
@@ -665,22 +882,6 @@
             "schema": {
               "type": "string",
               "title": "Name"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -721,6 +922,14 @@
         ],
         "summary": "Delete Egress",
         "operationId": "delete_egress_admin_api_egresses__name__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "name",
@@ -729,22 +938,6 @@
             "schema": {
               "type": "string",
               "title": "Name"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -777,6 +970,14 @@
         ],
         "summary": "Test Egress",
         "operationId": "test_egress_admin_api_egresses__name__test_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "name",
@@ -785,22 +986,6 @@
             "schema": {
               "type": "string",
               "title": "Name"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -835,6 +1020,14 @@
         ],
         "summary": "Usage History",
         "operationId": "usage_history_admin_api_usage_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "days",
@@ -846,22 +1039,6 @@
               "minimum": 1,
               "default": 7,
               "title": "Days"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -894,24 +1071,6 @@
         ],
         "summary": "List Exits",
         "operationId": "list_exits_admin_api_exits_get",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -920,18 +1079,16 @@
                 "schema": {}
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     },
     "/admin/api/exits/{key}/reset": {
@@ -941,6 +1098,14 @@
         ],
         "summary": "Reset Exit",
         "operationId": "reset_exit_admin_api_exits__key__reset_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "key",
@@ -949,22 +1114,6 @@
             "schema": {
               "type": "string",
               "title": "Key"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -997,24 +1146,6 @@
         ],
         "summary": "Discover Exits",
         "operationId": "discover_exits_admin_api_discover_post",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1023,18 +1154,16 @@
                 "schema": {}
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     },
     "/admin/api/block-probes": {
@@ -1044,6 +1173,14 @@
         ],
         "summary": "Block Probes",
         "operationId": "block_probes_admin_api_block_probes_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "limit",
@@ -1055,22 +1192,6 @@
               "minimum": 1,
               "default": 20,
               "title": "Limit"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1103,24 +1224,6 @@
         ],
         "summary": "List Clients",
         "operationId": "list_clients_admin_api_clients_get",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1129,18 +1232,16 @@
                 "schema": {}
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -1148,33 +1249,15 @@
         ],
         "summary": "Create Client",
         "operationId": "create_client_admin_api_clients_post",
-        "parameters": [
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApiClientCreate"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -1195,7 +1278,15 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     },
     "/admin/api/clients/{client_id}": {
@@ -1205,6 +1296,14 @@
         ],
         "summary": "Update Client",
         "operationId": "update_client_admin_api_clients__client_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "client_id",
@@ -1213,22 +1312,6 @@
             "schema": {
               "type": "string",
               "title": "Client Id"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1271,6 +1354,14 @@
         ],
         "summary": "List Client Keys",
         "operationId": "list_client_keys_admin_api_clients__client_id__keys_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "client_id",
@@ -1279,22 +1370,6 @@
             "schema": {
               "type": "string",
               "title": "Client Id"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1325,6 +1400,14 @@
         ],
         "summary": "Create Client Key",
         "operationId": "create_client_key_admin_api_clients__client_id__keys_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "client_id",
@@ -1333,22 +1416,6 @@
             "schema": {
               "type": "string",
               "title": "Client Id"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1391,6 +1458,14 @@
         ],
         "summary": "Revoke Client Key",
         "operationId": "revoke_client_key_admin_api_keys__key_id__revoke_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "key_id",
@@ -1399,22 +1474,6 @@
             "schema": {
               "type": "string",
               "title": "Key Id"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1447,6 +1506,14 @@
         ],
         "summary": "Client Usage",
         "operationId": "client_usage_admin_api_clients__client_id__usage_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "client_id",
@@ -1467,22 +1534,6 @@
               "minimum": 1,
               "default": 7,
               "title": "Days"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1515,6 +1566,14 @@
         ],
         "summary": "Api Activity",
         "operationId": "api_activity_admin_api_activity_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
             "name": "limit",
@@ -1526,22 +1585,6 @@
               "minimum": 1,
               "default": 50,
               "title": "Limit"
-            }
-          },
-          {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Admin-Token"
             }
           }
         ],
@@ -1574,21 +1617,237 @@
         ],
         "summary": "Api Overview",
         "operationId": "api_overview_admin_api_api_overview_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
+      }
+    },
+    "/admin/api/users": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List Users",
+        "operationId": "list_users_admin_api_users_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Create User",
+        "operationId": "create_user_admin_api_users_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
+      }
+    },
+    "/admin/api/users/{user_id}": {
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Update User",
+        "operationId": "update_user_admin_api_users__user_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
         "parameters": [
           {
-            "name": "X-Admin-Token",
-            "in": "header",
-            "required": false,
+            "name": "user_id",
+            "in": "path",
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
+              "type": "string",
+              "title": "User Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
-              ],
-              "title": "X-Admin-Token"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/users/{user_id}/password": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Set User Password",
+        "operationId": "set_user_password_admin_api_users__user_id__password_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasswordUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/users/{user_id}/tokens": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "User Tokens",
+        "operationId": "user_tokens_admin_api_users__user_id__tokens_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
             }
           }
         ],
@@ -1612,6 +1871,260 @@
             }
           }
         }
+      }
+    },
+    "/admin/api/tokens": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "All Tokens",
+        "operationId": "all_tokens_admin_api_tokens_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "active_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Active Only"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/tokens/{jti}/revoke": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Revoke Token",
+        "operationId": "revoke_token_admin_api_tokens__jti__revoke_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "jti",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Jti"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/users/{user_id}/tokens/revoke-all": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Revoke User Tokens",
+        "operationId": "revoke_user_tokens_admin_api_users__user_id__tokens_revoke_all_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "User Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/analytics/usage": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Analytics Usage",
+        "operationId": "analytics_usage_admin_api_analytics_usage_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(hour|day|month)$",
+              "default": "hour",
+              "title": "Bucket"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/analytics/summary": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Analytics Summary",
+        "operationId": "analytics_summary_admin_api_analytics_summary_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     }
   },
@@ -2270,6 +2783,28 @@
         ],
         "title": "JobView"
       },
+      "LoginRequest": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 3,
+            "title": "Email"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "title": "LoginRequest"
+      },
       "Money": {
         "properties": {
           "amount": {
@@ -2324,6 +2859,21 @@
         },
         "type": "object",
         "title": "Money"
+      },
+      "PasswordUpdate": {
+        "properties": {
+          "password": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 8,
+            "title": "Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "title": "PasswordUpdate"
       },
       "ProductResponse": {
         "properties": {
@@ -2429,6 +2979,24 @@
         },
         "type": "object",
         "title": "Rating"
+      },
+      "RefreshRequest": {
+        "properties": {
+          "refresh_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 10
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refresh Token"
+          }
+        },
+        "type": "object",
+        "title": "RefreshRequest"
       },
       "ResolveRequest": {
         "properties": {
@@ -2743,6 +3311,117 @@
         "type": "object",
         "title": "ShippingOption"
       },
+      "UserCreate": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 3,
+            "title": "Email"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 8,
+            "title": "Password"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role",
+            "default": "user"
+          },
+          "daily_quota": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Daily Quota",
+            "default": 1000
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "name",
+          "password"
+        ],
+        "title": "UserCreate"
+      },
+      "UserUpdate": {
+        "properties": {
+          "email": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "daily_quota": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Quota"
+          },
+          "active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active"
+          }
+        },
+        "type": "object",
+        "title": "UserUpdate"
+      },
       "ValidationError": {
         "properties": {
           "loc": {
@@ -2896,11 +3575,22 @@
       }
     },
     "securitySchemes": {
-      "APIKeyHeader": {
+      "HTTPBearer": {
+        "type": "http",
+        "description": "JWT access token from POST /auth/token or POST /auth/login. Paste only the access_token value; Swagger adds the 'Bearer ' prefix. Refresh tokens are only valid at POST /auth/refresh.",
+        "scheme": "bearer"
+      },
+      "LegacyApiKey": {
         "type": "apiKey",
-        "description": "Per-client API key. Create one in the admin UI.",
+        "description": "Legacy per-client API key (`amz_...`). JWT access tokens are preferred.",
         "in": "header",
         "name": "X-API-Key"
+      },
+      "AdminToken": {
+        "type": "apiKey",
+        "description": "Legacy admin token from `ADMIN_TOKEN`; JWT admin access tokens are preferred.",
+        "in": "header",
+        "name": "X-Admin-Token"
       }
     }
   },

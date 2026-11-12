@@ -22,17 +22,41 @@ that same page. It does not fetch every child variant.
 `/v1` requires authentication (`API_REQUIRE_KEY=true` by default). JWT access
 tokens are primary; legacy API keys remain while `LEGACY_API_KEYS_ENABLED=true`.
 
-Get a token pair with `POST /auth/token`, then send:
+Get a token pair with `POST /auth/token`, then send the **access token**:
 
 ```http
-Authorization: Bearer <JWT access token>
+Authorization: Bearer <access_token>
 ```
+
+Do not send the `refresh_token` to `/v1`; it is only valid at
+`POST /auth/refresh`. Do not send a JWT in `X-API-Key`; that header is only for
+legacy `amz_...` keys.
 
 Access tokens last 15 minutes and refresh tokens 7 days by default. Refresh
 tokens rotate on every use and reuse revokes the token family. Missing, invalid,
 expired or revoked tokens return `401`; a user over their daily quota returns
 `429`. Browser clients use `POST /auth/login`, which puts the refresh token in
 an HttpOnly cookie.
+
+### Authorizing in Swagger UI
+
+Open `/docs`, click **Authorize**, and choose **HTTPBearer** for a JWT. Paste
+only the `access_token` value; Swagger adds the `Bearer ` prefix. Use
+**LegacyApiKey** only for legacy `X-API-Key: amz_...` credentials. If you use the
+per-operation `authorization` header field instead, enter the full value:
+`Bearer <access_token>`.
+
+### Authentication troubleshooting
+
+| Error detail | Cause | Fix |
+|---|---|---|
+| `Invalid, revoked, or inactive API key` | A JWT was sent in `X-API-Key`, or a legacy key is revoked/disabled. | Send the JWT as `Authorization: Bearer <access_token>`. |
+| `Missing access token...` | No `Authorization` header, or the `Bearer ` scheme is missing. | Use `Authorization: Bearer <access_token>`. |
+| `Invalid token` | Malformed token: quotes, an extra `Bearer ` prefix, a truncated copy, or a token signed with a different `JWT_SECRET` after a restart. | Copy only the JWT value; restart with the same `JWT_SECRET`; get a fresh token. |
+| `Token expired` | The access token is older than `ACCESS_TOKEN_MINUTES`. | Call `POST /auth/refresh` and use the new `access_token`. |
+| `Expected access token` | A refresh token was sent to `/v1`. | Use the `access_token` from the token pair, not the `refresh_token`. |
+| `User is inactive or missing` | The account was disabled or deleted. | Ask an admin to reactivate the user or create a new one. |
+| `Missing or invalid admin credentials` | A JWT was sent in `X-Admin-Token`. | Send admin JWTs as `Authorization: Bearer <access_token>`. |
 
 Legacy clients can still send `X-API-Key: amz_...` or
 `Authorization: Bearer amz_...`. See [`PUBLIC_API.md`](./PUBLIC_API.md) for the
@@ -240,7 +264,12 @@ Poll `GET /v1/jobs/{job_id}` until `status` is `succeeded` or `failed`.
 ### Example
 
 ```bash
+ACCESS=$(curl -s -X POST http://127.0.0.1:8000/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"email":"user@example.com","password":"your-password"}' | jq -r .access_token)
+
 curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
+  -H "Authorization: Bearer $ACCESS" \
   -H 'content-type: application/json' \
   -d '{"url":"https://www.amazon.ae/dp/B0CNT61VMZ"}' | jq
 ```
@@ -266,6 +295,11 @@ Returns the current job state. Job results are held in memory for one hour.
 
 Statuses: `queued`, `running`, `succeeded`, `failed`.
 
+```bash
+curl -s "http://127.0.0.1:8000/v1/jobs/$JOB_ID" \
+  -H "Authorization: Bearer $ACCESS" | jq
+```
+
 ---
 
 ## GET `/v1/products/{asin}`
@@ -277,7 +311,8 @@ Returns a cached product by ASIN.
 - Cached entries expire after 10 minutes.
 
 ```bash
-curl -s http://127.0.0.1:8000/v1/products/B0CNT61VMZ | jq
+curl -s http://127.0.0.1:8000/v1/products/B0CNT61VMZ \
+  -H "Authorization: Bearer $ACCESS" | jq
 ```
 
 ---
@@ -286,14 +321,17 @@ curl -s http://127.0.0.1:8000/v1/products/B0CNT61VMZ | jq
 
 Queues up to 50 URLs. Returns `202` immediately.
 
-```json
-{
-  "urls": [
-    "https://www.amazon.ae/dp/B0CNT61VMZ",
-    "https://www.amazon.ae/dp/B0CNT2JSDH"
-  ],
-  "refresh": false
-}
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/products/import \
+  -H "Authorization: Bearer $ACCESS" \
+  -H 'content-type: application/json' \
+  -d '{
+    "urls": [
+      "https://www.amazon.ae/dp/B0CNT61VMZ",
+      "https://www.amazon.ae/dp/B0CNT2JSDH"
+    ],
+    "refresh": false
+  }' | jq
 ```
 
 Response:
@@ -317,6 +355,11 @@ Response:
 
 Shows configured egresses, cooldown state, daily budget and counters. Proxy URLs
 are never returned; only `proxy_configured`.
+
+```bash
+curl -s http://127.0.0.1:8000/v1/egresses \
+  -H "Authorization: Bearer $ACCESS" | jq
+```
 
 ```json
 {
@@ -345,6 +388,8 @@ Use this to see which VPN ports are healthy and which are cooling down.
 ---
 
 ## GET `/healthz`
+
+Public; no authentication required.
 
 ```json
 {
@@ -406,7 +451,8 @@ Example:
 The admin console is the separate Next.js frontend at `http://127.0.0.1:3000`.
 Admin API calls require an admin JWT. `X-Admin-Token` is also accepted when
 `ADMIN_TOKEN` is set, for CLI scripts. There is no unauthenticated loopback
-bypass.
+bypass. In Swagger UI, use **HTTPBearer** for an admin JWT; **AdminToken** is
+only for the legacy `X-Admin-Token` value.
 
 ```text
 GET    /admin/api/overview
@@ -502,5 +548,5 @@ Only loopback/private proxy hosts are accepted by default
   into cooldown (30 min default). The next egress is tried. Keep 3–5 healthy
   egresses and a 10–15 s per-egress gap.
 - **Cache:** 10 minutes per ASIN. `refresh=true` bypasses it.
-- **Jobs:** in-memory, one hour retention. Cache: SQLite. For production, move
-  jobs to Postgres and run multiple workers.
+- **Jobs:** in-memory, one hour retention. Cache and usage: PostgreSQL. For
+  production, move jobs to Celery + RabbitMQ and run multiple workers.
