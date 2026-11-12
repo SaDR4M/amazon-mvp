@@ -164,7 +164,41 @@ class ApiUsageDaily(Base):
     successes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     errors: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     cache_hits: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    quota_used: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    quota_reserved: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     last_request_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class QuotaReservation(Base):
+    __tablename__ = "quota_reservations"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('reserved', 'consumed', 'released')", name="status_values"
+        ),
+        Index(
+            "ix_quota_reservations_subject",
+            "subject_type",
+            "subject_id",
+            "day",
+            "status",
+        ),
+        Index("ix_quota_reservations_expires", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subject_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    day: Mapped[date] = mapped_column(Date, nullable=False)
+    job_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    units: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="reserved", server_default="reserved"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ExitStateRow(Base):

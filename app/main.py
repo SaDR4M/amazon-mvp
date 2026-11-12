@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from app.services.cache import ProductCache
 from app.services.block_probe import BlockProbeStore
 from app.services.jobs import JobManager
 from app.services.product import ProductService
+from app.services.quota import QuotaService
 from app.services.stats import Stats
 from app.services.usage import UsageStore
 
@@ -82,6 +85,10 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         api_store = ApiStore(db)
         auth_store = AuthStore(db)
         block_probes = BlockProbeStore(db)
+        quota = QuotaService(
+            db, reservation_ttl_seconds=settings.job_retention_seconds + 300
+        )
+        await quota.cleanup_expired()
         if settings.api_key:
             await api_store.ensure_client("legacy", "Legacy global API key", daily_quota=10**9)
         if (
@@ -106,7 +113,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         if initialize is not None:
             await initialize()
         service = ProductService(active_fetcher, cache, stats, settings)
-        jobs = JobManager(service, stats, settings)
+        jobs = JobManager(service, stats, settings, quota)
         app.state.settings = settings
         app.state.db = db
         app.state.cache = cache
@@ -114,6 +121,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.api_store = api_store
         app.state.auth_store = auth_store
         app.state.block_probes = block_probes
+        app.state.quota = quota
         app.state.config_store = config_store
         app.state.stats = stats
         app.state.fetcher = active_fetcher
@@ -192,6 +200,46 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 }
             },
             headers=headers,
+        )
+
+    async def _quota_status(request: Request, client: dict) -> dict:
+        subject_type = client.get("quota_subject_type")
+        if not subject_type:
+            return {"used": 0, "reserved": 0, "limit": int(client.get("daily_quota") or 0), "remaining": 0}
+        return await request.app.state.quota.status(
+            subject_type, client["quota_subject_id"], int(client["daily_quota"])
+        )
+
+    async def _reserve_quota(request: Request, job_ids: list[str]) -> bool:
+        client = request.state.api_client
+        subject_type = client.get("quota_subject_type")
+        if not subject_type:
+            return False
+        return await request.app.state.quota.reserve_many(
+            subject_type,
+            client["quota_subject_id"],
+            job_ids,
+            int(client["daily_quota"]),
+        )
+
+    async def _quota_exceeded(request: Request) -> HTTPException:
+        client = request.state.api_client
+        status = await _quota_status(request, client)
+        now = datetime.now(timezone.utc)
+        tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        retry_after = max(1, int((tomorrow - now).total_seconds()))
+        return HTTPException(
+            status_code=429,
+            detail=(
+                f"Daily product fetch quota exceeded "
+                f"({status['used']}/{status['limit']})"
+            ),
+            headers={
+                "Retry-After": str(retry_after),
+                "X-Quota-Limit": str(status["limit"]),
+                "X-Quota-Remaining": "0",
+                "X-Quota-Reset": tomorrow.isoformat(),
+            },
         )
 
     @app.middleware("http")
@@ -290,6 +338,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             user = await request.app.state.auth_store.get_user(client["user_id"])
             if user is None:
                 raise HTTPException(status_code=401, detail="User not found")
+            quota = await _quota_status(request, client)
             return {
                 "client_id": None,
                 "user_id": user["id"],
@@ -297,17 +346,28 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 "email": user["email"],
                 "role": user["role"],
                 "daily_quota": user["daily_quota"],
-                "used_today": await store.count_events_today_user(user["id"]),
+                "used_today": quota["used"],
+                "fetches_used_today": quota["used"],
+                "fetches_reserved": quota["reserved"],
+                "fetch_limit": quota["limit"],
+                "fetches_remaining": quota["remaining"],
+                "requests_today": await store.count_events_today_user(user["id"]),
                 "usage_today": await store.usage_summary_user(user["id"], 1),
                 "usage_7d": await store.usage_summary_user(user["id"], 7),
             }
+        quota = await _quota_status(request, client)
         return {
             "client_id": client["client_id"],
             "user_id": None,
             "name": client["name"],
             "key_prefix": client.get("key_prefix"),
             "daily_quota": client["daily_quota"],
-            "used_today": await store.count_events_today(client["client_id"]),
+            "used_today": quota["used"],
+            "fetches_used_today": quota["used"],
+            "fetches_reserved": quota["reserved"],
+            "fetch_limit": quota["limit"],
+            "fetches_remaining": quota["remaining"],
+            "requests_today": await store.count_events_today(client["client_id"]),
             "usage_today": await store.usage_summary(client["client_id"], 1),
             "usage_7d": await store.usage_summary(client["client_id"], 7),
         }
@@ -321,13 +381,19 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         if client.get("auth_type") == "anonymous":
             raise HTTPException(status_code=401, detail="Authentication required")
         store = request.app.state.api_store
+        quota = await _quota_status(request, client)
         if client.get("user_id"):
             return {
                 "client_id": None,
                 "user_id": client["user_id"],
                 "name": client["name"],
                 "daily_quota": client["daily_quota"],
-                "used_today": await store.count_events_today_user(client["user_id"]),
+                "used_today": quota["used"],
+                "fetches_used_today": quota["used"],
+                "fetches_reserved": quota["reserved"],
+                "fetch_limit": quota["limit"],
+                "fetches_remaining": quota["remaining"],
+                "requests_today": await store.count_events_today_user(client["user_id"]),
                 "summary": await store.usage_summary_user(client["user_id"], days),
                 "recent": await store.recent_events_user(client["user_id"], 50),
             }
@@ -336,7 +402,12 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "user_id": None,
             "name": client["name"],
             "daily_quota": client["daily_quota"],
-            "used_today": await store.count_events_today(client["client_id"]),
+            "used_today": quota["used"],
+            "fetches_used_today": quota["used"],
+            "fetches_reserved": quota["reserved"],
+            "fetch_limit": quota["limit"],
+            "fetches_remaining": quota["remaining"],
+            "requests_today": await store.count_events_today(client["client_id"]),
             "summary": await store.usage_summary(client["client_id"], days),
             "recent": await store.recent_events(client["client_id"], 50),
         }
@@ -412,7 +483,27 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                     headers={"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
                 )
 
-        job = request.app.state.jobs.submit(str(payload.url), refresh=payload.refresh)
+        client = request.state.api_client
+        job_id = uuid.uuid4().hex
+        reserved = False
+        if client.get("quota_subject_type"):
+            reserved = await _reserve_quota(request, [job_id])
+            if not reserved:
+                error = await _quota_exceeded(request)
+                raise error
+        try:
+            job = request.app.state.jobs.submit(
+                str(payload.url),
+                refresh=payload.refresh,
+                job_id=job_id,
+                owner_user_id=client.get("user_id"),
+                owner_client_id=client.get("client_id"),
+                quota_reserved=reserved,
+            )
+        except Exception:
+            if reserved:
+                await request.app.state.quota.release(job_id)
+            raise
         wait_ms = payload.wait_ms
         if wait_ms is None:
             wait_ms = request.app.state.settings.wait_ms_default
@@ -450,7 +541,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     )
     async def get_job(job_id: str, request: Request):
         job = request.app.state.jobs.get(job_id)
-        if job is None:
+        if job is None or not request.app.state.jobs.owned_by(job, request.state.api_client):
             raise HTTPException(status_code=404, detail="Job not found")
         return job.view()
 
@@ -490,10 +581,32 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     )
     async def import_products(payload: ImportRequest, request: Request):
         parsed_urls = [parse_amazon_url(url) for url in payload.urls]
-        jobs = [
-            request.app.state.jobs.submit(str(parsed.original_url), refresh=payload.refresh)
-            for parsed in parsed_urls
-        ]
+        client = request.state.api_client
+        job_ids = [uuid.uuid4().hex for _ in parsed_urls]
+        reserved = False
+        if client.get("quota_subject_type"):
+            reserved = await _reserve_quota(request, job_ids)
+            if not reserved:
+                error = await _quota_exceeded(request)
+                raise error
+        jobs = []
+        try:
+            for job_id, parsed in zip(job_ids, parsed_urls):
+                jobs.append(
+                    request.app.state.jobs.submit(
+                        str(parsed.original_url),
+                        refresh=payload.refresh,
+                        job_id=job_id,
+                        owner_user_id=client.get("user_id"),
+                        owner_client_id=client.get("client_id"),
+                        quota_reserved=reserved,
+                    )
+                )
+        except Exception:
+            if reserved:
+                for job_id in job_ids:
+                    await request.app.state.quota.release(job_id)
+            raise
         return {
             "jobs": [
                 {"job_id": job.id, "status": job.status, "url": job.url, "asin": parsed.asin}

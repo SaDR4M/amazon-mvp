@@ -15,9 +15,6 @@ api_key_header = APIKeyHeader(
     description="Legacy per-client API key (`amz_...`). JWT access tokens are preferred.",
 )
 
-ACCOUNT_PATHS = {"/v1/me", "/v1/usage", "/v1/usage/series", "/v1/history"}
-
-
 async def require_api_client(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Security(http_bearer),
@@ -38,13 +35,6 @@ async def require_api_client(
                 detail=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
-        used = await api_store.count_events_today_user(user["id"])
-        if request.url.path not in ACCOUNT_PATHS and used >= int(user["daily_quota"]):
-            raise HTTPException(
-                status_code=429,
-                detail=f"Daily API quota exceeded ({used}/{user['daily_quota']})",
-                headers={"Retry-After": "3600"},
-            )
         principal = {
             "client_id": None,
             "user_id": user["id"],
@@ -54,6 +44,8 @@ async def require_api_client(
             "email": user["email"],
             "role": user["role"],
             "daily_quota": user["daily_quota"],
+            "quota_subject_type": "user",
+            "quota_subject_id": user["id"],
             "auth_type": "jwt",
         }
         request.state.api_client = principal
@@ -76,6 +68,8 @@ async def require_api_client(
                 "name": "Legacy API key",
                 "role": "user",
                 "daily_quota": 10**9,
+                "quota_subject_type": "client",
+                "quota_subject_id": "legacy",
                 "auth_type": "legacy_global",
             }
             request.state.api_client = principal
@@ -88,13 +82,6 @@ async def require_api_client(
                 detail="Invalid, revoked, or inactive API key",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        used = await api_store.count_events_today(record["client_id"])
-        if request.url.path not in ACCOUNT_PATHS and used >= int(record["daily_quota"]):
-            raise HTTPException(
-                status_code=429,
-                detail=f"Daily API quota exceeded ({used}/{record['daily_quota']})",
-                headers={"Retry-After": "3600"},
-            )
         principal = {
             "client_id": record["client_id"],
             "user_id": None,
@@ -103,6 +90,8 @@ async def require_api_client(
             "name": record["name"],
             "role": "user",
             "daily_quota": record["daily_quota"],
+            "quota_subject_type": "client",
+            "quota_subject_id": record["client_id"],
             "auth_type": "legacy_api_key",
         }
         request.state.api_client = principal
@@ -116,6 +105,8 @@ async def require_api_client(
             "name": "Anonymous",
             "role": "user",
             "daily_quota": 10**9,
+            "quota_subject_type": None,
+            "quota_subject_id": None,
             "auth_type": "anonymous",
         }
         request.state.api_client = principal

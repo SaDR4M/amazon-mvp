@@ -121,8 +121,12 @@ def test_daily_quota_is_enforced(tmp_path: Path) -> None:
     with TestClient(app) as client:
         _, key = _create_key(client, quota=1)
         api = {"X-API-Key": key}
-        first = client.post("/v1/products/resolve", headers=api, json={"url": EXAMPLE})
+        first = client.post(
+            "/v1/products/resolve", headers=api, json={"url": EXAMPLE, "refresh": True}
+        )
         assert first.status_code == 200
-        second = client.post("/v1/products/resolve", headers=api, json={"url": EXAMPLE})
+        second = client.post(
+            "/v1/products/resolve", headers=api, json={"url": EXAMPLE, "refresh": True}
+        )
         assert second.status_code == 429
         assert "quota" in second.json()["detail"].lower()

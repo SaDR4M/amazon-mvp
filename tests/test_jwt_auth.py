@@ -44,6 +44,19 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _wait_for_job(client: TestClient, job_id: str, headers: dict[str, str]) -> dict:
+    import time
+
+    for _ in range(200):
+        response = client.get(f"/v1/jobs/{job_id}", headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if body["status"] in {"succeeded", "failed"}:
+            return body
+        time.sleep(0.01)
+    raise AssertionError("job did not finish")
+
+
 def _create_user(
     client: TestClient,
     *,
@@ -182,22 +195,81 @@ def test_admin_can_revoke_user_access_token(tmp_path: Path) -> None:
         assert client.get("/auth/me", headers=_auth(user_access)).status_code == 401
 
 
-def test_quota_blocks_api_but_not_account_pages(tmp_path: Path) -> None:
+def test_quota_blocks_fetches_but_not_polling_or_account_pages(tmp_path: Path) -> None:
     app = _app(tmp_path)
     with TestClient(app) as client:
         _create_user(client, email="quota@test", name="Quota", daily_quota=1)
         access = _login(client, "quota@test")
         headers = _auth(access)
 
-        assert client.get("/v1/egresses", headers=headers).status_code == 200
-        blocked = client.get("/v1/egresses", headers=headers)
-        assert blocked.status_code == 429
-        assert "Daily API quota exceeded" in blocked.json()["detail"]
+        queued = client.post(
+            "/v1/products/resolve",
+            headers=headers,
+            json={"url": EXAMPLE, "wait_ms": 0, "refresh": True},
+        )
+        assert queued.status_code == 202
+        job_id = queued.json()["job_id"]
 
-        # Account pages stay reachable so users can inspect their quota use.
+        me = client.get("/v1/me", headers=headers)
+        assert me.json()["fetches_used_today"] + me.json()["fetches_reserved"] == 1
+
+        job = _wait_for_job(client, job_id, headers)
+        assert job["status"] == "succeeded"
+
+        me = client.get("/v1/me", headers=headers)
+        assert me.json()["fetches_used_today"] == 1
+        assert me.json()["fetches_reserved"] == 0
+        assert me.json()["fetches_remaining"] == 0
+
+        blocked = client.post(
+            "/v1/products/resolve",
+            headers=headers,
+            json={"url": EXAMPLE, "refresh": True},
+        )
+        assert blocked.status_code == 429
+        assert "product fetch quota" in blocked.json()["detail"].lower()
+
+        # Polling the existing job and account/egress endpoints stay free.
+        assert client.get(f"/v1/jobs/{job_id}", headers=headers).status_code == 200
+        assert client.get("/v1/egresses", headers=headers).status_code == 200
         assert client.get("/v1/me", headers=headers).status_code == 200
         assert client.get("/v1/usage", headers=headers).status_code == 200
         assert client.get("/v1/history", headers=headers).status_code == 200
+
+
+def test_cache_hit_is_free(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        _create_user(client, email="cache@test", name="Cache", daily_quota=1)
+        headers = _auth(_login(client, "cache@test"))
+
+        first = client.post("/v1/products/resolve", headers=headers, json={"url": EXAMPLE})
+        assert first.status_code == 200
+        second = client.post("/v1/products/resolve", headers=headers, json={"url": EXAMPLE})
+        assert second.status_code == 200
+        assert second.headers["X-Cache"] == "HIT"
+
+        me = client.get("/v1/me", headers=headers).json()
+        assert me["fetches_used_today"] == 1
+        assert me["fetches_remaining"] == 0
+
+
+def test_import_reserves_all_or_nothing(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        _create_user(client, email="import@test", name="Import", daily_quota=1)
+        headers = _auth(_login(client, "import@test"))
+        urls = [EXAMPLE, "https://www.amazon.ae/dp/B0CNT2JSDH"]
+
+        rejected = client.post(
+            "/v1/products/import", headers=headers, json={"urls": urls, "refresh": True}
+        )
+        assert rejected.status_code == 429
+        assert "product fetch quota" in rejected.json()["detail"].lower()
+
+        me = client.get("/v1/me", headers=headers).json()
+        assert me["fetches_reserved"] == 0
+        assert me["fetches_used_today"] == 0
 
 
 def test_admin_api_has_no_anonymous_loopback_bypass(tmp_path: Path) -> None:
@@ -232,3 +304,27 @@ def test_admin_user_list_is_not_n_plus_one(tmp_path: Path) -> None:
         assert len(response.json()["users"]) == 9
         selects = [item for item in statements if item.lstrip().upper().startswith("SELECT")]
         assert len(selects) <= 10
+
+
+def test_jobs_are_scoped_to_their_owner(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        _create_user(client, email="owner@test", name="Owner")
+        _create_user(client, email="other@test", name="Other")
+        _create_user(client, email="job-admin@test", name="Job Admin", role="admin")
+
+        owner_headers = _auth(_login(client, "owner@test"))
+        other_headers = _auth(_login(client, "other@test"))
+        admin_headers = _auth(_login(client, "job-admin@test"))
+
+        queued = client.post(
+            "/v1/products/resolve",
+            headers=owner_headers,
+            json={"url": EXAMPLE, "wait_ms": 0},
+        )
+        assert queued.status_code == 202
+        job_id = queued.json()["job_id"]
+
+        assert client.get(f"/v1/jobs/{job_id}", headers=other_headers).status_code == 404
+        assert client.get(f"/v1/jobs/{job_id}", headers=admin_headers).status_code == 200
+        assert client.get(f"/v1/jobs/{job_id}", headers=owner_headers).status_code == 200

@@ -370,13 +370,15 @@ class ApiStore:
                     func.coalesce(func.sum(ApiUsageDaily.errors), 0),
                     func.coalesce(func.sum(ApiUsageDaily.cache_hits), 0),
                     func.max(ApiUsageDaily.last_request_at),
+                    func.coalesce(func.sum(ApiUsageDaily.quota_used), 0),
+                    func.coalesce(func.sum(ApiUsageDaily.quota_reserved), 0),
                 ).where(
                     ApiUsageDaily.subject_type == subject_type,
                     ApiUsageDaily.subject_id == subject_id,
                     ApiUsageDaily.day >= _start_of_window(days),
                 )
             )
-            requests, successes, errors, cache_hits, last_at = row.one()
+            requests, successes, errors, cache_hits, last_at, fetches_used, fetches_reserved = row.one()
         requests = int(requests or 0)
         successes = int(successes or 0)
         return {
@@ -385,6 +387,8 @@ class ApiStore:
             "successes": successes,
             "errors": int(errors or 0),
             "cache_hits": int(cache_hits or 0),
+            "fetches_used": int(fetches_used or 0),
+            "fetches_reserved": int(fetches_reserved or 0),
             "success_rate": round(successes / requests, 4) if requests else None,
             "last_request_at": as_iso(last_at),
         }
@@ -421,6 +425,8 @@ class ApiStore:
                     ApiUsageDaily.successes,
                     ApiUsageDaily.errors,
                     ApiUsageDaily.cache_hits,
+                    ApiUsageDaily.quota_used,
+                    ApiUsageDaily.quota_reserved,
                     ApiUsageDaily.last_request_at,
                 ).where(
                     ApiUsageDaily.subject_type == subject_type,
@@ -430,7 +436,7 @@ class ApiStore:
             )
         ).all()
         grouped: dict[str, dict[str, Any]] = {}
-        for subject_id, day, requests, successes, errors, cache_hits, last_at in rows:
+        for subject_id, day, requests, successes, errors, cache_hits, quota_used, quota_reserved, last_at in rows:
             entry = grouped.setdefault(
                 subject_id,
                 {
@@ -438,12 +444,16 @@ class ApiStore:
                     "successes": 0,
                     "errors": 0,
                     "cache_hits": 0,
+                    "quota_used": 0,
+                    "quota_reserved": 0,
                     "last_request_at": None,
                     "today": {
                         "requests": 0,
                         "successes": 0,
                         "errors": 0,
                         "cache_hits": 0,
+                        "quota_used": 0,
+                        "quota_reserved": 0,
                         "last_request_at": None,
                     },
                 },
@@ -452,6 +462,8 @@ class ApiStore:
             entry["successes"] += int(successes or 0)
             entry["errors"] += int(errors or 0)
             entry["cache_hits"] += int(cache_hits or 0)
+            entry["quota_used"] += int(quota_used or 0)
+            entry["quota_reserved"] += int(quota_reserved or 0)
             if last_at and (entry["last_request_at"] is None or last_at > entry["last_request_at"]):
                 entry["last_request_at"] = last_at
             if today_days and day >= _start_of_today():
@@ -459,6 +471,8 @@ class ApiStore:
                 entry["today"]["successes"] += int(successes or 0)
                 entry["today"]["errors"] += int(errors or 0)
                 entry["today"]["cache_hits"] += int(cache_hits or 0)
+                entry["today"]["quota_used"] += int(quota_used or 0)
+                entry["today"]["quota_reserved"] += int(quota_reserved or 0)
                 if last_at and (
                     entry["today"]["last_request_at"] is None
                     or last_at > entry["today"]["last_request_at"]
@@ -475,6 +489,8 @@ class ApiStore:
                     "successes": entry["today"]["successes"],
                     "errors": entry["today"]["errors"],
                     "cache_hits": entry["today"]["cache_hits"],
+                    "fetches_used": entry["today"]["quota_used"],
+                    "fetches_reserved": entry["today"]["quota_reserved"],
                     "success_rate": (
                         round(entry["today"]["successes"] / entry["today"]["requests"], 4)
                         if entry["today"]["requests"]
@@ -488,6 +504,8 @@ class ApiStore:
                     "successes": entry["successes"],
                     "errors": entry["errors"],
                     "cache_hits": entry["cache_hits"],
+                    "fetches_used": entry["quota_used"],
+                    "fetches_reserved": entry["quota_reserved"],
                     "success_rate": (
                         round(entry["successes"] / requests, 4) if requests else None
                     ),
@@ -499,6 +517,8 @@ class ApiStore:
                     "successes": entry["successes"],
                     "errors": entry["errors"],
                     "cache_hits": entry["cache_hits"],
+                    "fetches_used": entry["quota_used"],
+                    "fetches_reserved": entry["quota_reserved"],
                     "success_rate": (
                         round(entry["successes"] / requests, 4) if requests else None
                     ),
@@ -514,6 +534,8 @@ class ApiStore:
             "successes": 0,
             "errors": 0,
             "cache_hits": 0,
+            "fetches_used": 0,
+            "fetches_reserved": 0,
             "success_rate": None,
             "last_request_at": None,
         }
@@ -702,6 +724,9 @@ class ApiStore:
                         select(func.coalesce(func.sum(ApiUsageDaily.cache_hits), 0)).where(
                             ApiUsageDaily.day >= start
                         ).scalar_subquery(),
+                        select(func.coalesce(func.sum(ApiUsageDaily.quota_used), 0)).where(
+                            ApiUsageDaily.day >= start
+                        ).scalar_subquery(),
                     )
                 )
             ).one()
@@ -713,6 +738,7 @@ class ApiStore:
             "requests": int(row[3] or 0),
             "errors": int(row[4] or 0),
             "cache_hits": int(row[5] or 0),
+            "fetches": int(row[6] or 0),
         }
 
     async def close(self) -> None:
