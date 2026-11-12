@@ -116,10 +116,12 @@ class JobExecutor:
         retryable = isinstance(exc, RETRYABLE_ERRORS)
         job_id = job["job_id"]
         if retryable and attempt < int(job["max_attempts"]):
-            base = min(60, 5 * (2 ** max(0, attempt - 1)))
-            countdown = int(
-                min(900, exc.retry_after or base) * random.uniform(0.9, 1.1)
-            )
+            if exc.retry_after:
+                # Never retry before the shared pacing/cooldown gate opens.
+                countdown = min(900, int(exc.retry_after) + random.randint(1, 5))
+            else:
+                base = min(60, 5 * (2 ** max(0, attempt - 1)))
+                countdown = int(base * random.uniform(0.9, 1.1))
             await self.job_store.mark_retrying(
                 job_id, error, attempt, utcnow() + timedelta(seconds=countdown)
             )

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.converters import utcnow
@@ -69,18 +69,82 @@ class UsageStore:
         }
 
     async def load_exit_state(self, key: str) -> dict[str, Any] | None:
+        states = await self.load_exit_states([key])
+        return states.get(key)
+
+    async def load_exit_states(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+        if not keys:
+            return {}
         async with self.db.session() as session:
-            row = await session.get(ExitStateRow, key)
-        if row is None:
-            return None
-        cooldown = row.cooldown_until.timestamp() if row.cooldown_until else 0.0
-        return {
-            "cooldown_until": float(cooldown or 0),
-            "retired": bool(row.retired),
-            "consecutive_blocks": int(row.consecutive_blocks or 0),
-            "last_kind": row.last_kind,
-            "last_error": row.last_error,
-        }
+            rows = (
+                await session.scalars(
+                    select(ExitStateRow).where(ExitStateRow.key.in_(keys))
+                )
+            ).all()
+        result = {}
+        for row in rows:
+            cooldown = row.cooldown_until.timestamp() if row.cooldown_until else 0.0
+            next_allowed = row.next_allowed_at.timestamp() if row.next_allowed_at else 0.0
+            result[row.key] = {
+                "cooldown_until": float(cooldown or 0),
+                "retired": bool(row.retired),
+                "consecutive_blocks": int(row.consecutive_blocks or 0),
+                "last_kind": row.last_kind,
+                "last_error": row.last_error,
+                "next_allowed_at": float(next_allowed or 0),
+            }
+        return result
+
+    async def acquire_exit_slot(
+        self,
+        key: str,
+        gap_seconds: float,
+        *,
+        cooldown_until: float = 0.0,
+        retired: bool = False,
+        last_kind: str | None = None,
+        last_error: str | None = None,
+    ) -> bool:
+        """Atomically reserve the next fetch slot for an exit across processes."""
+        now = utcnow()
+        cooldown = (
+            datetime.fromtimestamp(cooldown_until, tz=timezone.utc)
+            if cooldown_until and cooldown_until > 0
+            else None
+        )
+        next_slot = now + timedelta(seconds=max(0.0, gap_seconds))
+        async with self.db.session() as session:
+            await session.execute(
+                pg_insert(ExitStateRow)
+                .values(
+                    key=key,
+                    cooldown_until=cooldown,
+                    retired=retired,
+                    consecutive_blocks=0,
+                    last_kind=last_kind,
+                    last_error=last_error,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(index_elements=[ExitStateRow.key])
+            )
+            result = await session.execute(
+                update(ExitStateRow)
+                .where(
+                    ExitStateRow.key == key,
+                    ExitStateRow.retired.is_(False),
+                    or_(
+                        ExitStateRow.cooldown_until.is_(None),
+                        ExitStateRow.cooldown_until <= now,
+                    ),
+                    or_(
+                        ExitStateRow.next_allowed_at.is_(None),
+                        ExitStateRow.next_allowed_at <= now,
+                    ),
+                )
+                .values(next_allowed_at=next_slot, updated_at=now)
+            )
+            await session.commit()
+            return result.rowcount > 0
 
     async def save_exit_state(
         self,

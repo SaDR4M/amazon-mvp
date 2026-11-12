@@ -287,6 +287,7 @@ class ExitStateRow(Base):
     consecutive_blocks: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_kind: Mapped[str | None] = mapped_column(String(64))
     last_error: Mapped[str | None] = mapped_column(Text)
+    next_allowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

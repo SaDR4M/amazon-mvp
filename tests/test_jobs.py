@@ -170,3 +170,36 @@ def test_admin_can_inspect_jobs(tmp_path: Path) -> None:
         stats = client.get("/admin/api/jobs/stats", headers=headers)
         assert stats.status_code == 200
         assert stats.json()["stats"]["succeeded"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_retry_waits_for_egress_pacing_gate() -> None:
+    from app.errors import AllEgressesBlockedError
+
+    class PacingService:
+        async def resolve(self, url: str, refresh: bool = False):
+            raise AllEgressesBlockedError("pacing", retry_after=120)
+
+    db = Database(TEST_DATABASE_URL)
+    store = JobStore(db)
+    quota = QuotaService(db)
+    settings = _settings()
+    try:
+        await store.create_jobs(
+            [
+                JobSpec(
+                    job_id="job-pacing",
+                    url=EXAMPLE_URL,
+                    marketplace="amazon.ae",
+                    asin="B0CNT61VMZ",
+                    refresh=True,
+                    max_attempts=3,
+                )
+            ]
+        )
+        executor = JobExecutor(PacingService(), store, quota, settings)
+        with pytest.raises(JobRetry) as caught:
+            await executor.execute("job-pacing", "test-worker")
+        assert caught.value.countdown >= 120
+    finally:
+        await db.dispose()

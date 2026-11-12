@@ -147,6 +147,8 @@ class ExitState:
             tomorrow = datetime.now(timezone.utc).date().toordinal() + 1
             next_day = datetime.fromordinal(tomorrow).replace(tzinfo=timezone.utc)
             return max(1, int((next_day - datetime.now(timezone.utc)).total_seconds()))
+        if self.next_allowed_at > time.time():
+            return max(1, int(self.next_allowed_at - time.time()) + 1)
         return 60
 
     def copy_state(self, other: "ExitState") -> None:
@@ -678,9 +680,25 @@ class CurlFetcher:
                 "error": str(exc)[:500],
             }
 
+    async def _sync_exit_state(self, exits: list[ExitState]) -> None:
+        if self.usage is None or not exits:
+            return
+        saved_states = await self.usage.load_exit_states([exit_state.key for exit_state in exits])
+        for exit_state in exits:
+            saved = saved_states.get(exit_state.key)
+            if saved is None:
+                continue
+            exit_state.cooldown_until = saved["cooldown_until"]
+            exit_state.retired = saved["retired"]
+            exit_state.consecutive_blocks = saved["consecutive_blocks"]
+            exit_state.last_kind = saved["last_kind"]
+            exit_state.last_error = saved["last_error"]
+            exit_state.next_allowed_at = saved.get("next_allowed_at", 0.0)
+
     async def fetch(self, url: str) -> FetchResult:
         async with self._lock:
             exits = list(self.exits.values())
+        await self._sync_exit_state(exits)
 
         candidates = [exit_state for exit_state in exits if exit_state.available()]
         if not candidates:
@@ -702,6 +720,19 @@ class CurlFetcher:
         last_error: Exception | None = None
         # Each candidate is a distinct exit IP, so a retry never reuses the same IP.
         for exit_state in candidates[: self.settings.max_fetch_attempts]:
+            if self.usage is not None:
+                acquired = await self.usage.acquire_exit_slot(
+                    exit_state.key,
+                    exit_state.gap_seconds,
+                    cooldown_until=exit_state.cooldown_until,
+                    retired=exit_state.retired,
+                    last_kind=exit_state.last_kind,
+                    last_error=exit_state.last_error,
+                )
+                if not acquired:
+                    await self._sync_exit_state([exit_state])
+                    continue
+                exit_state.next_allowed_at = 0.0
             try:
                 return await exit_state.fetch(url)
             except ProductNotFoundError:
@@ -713,6 +744,14 @@ class CurlFetcher:
             raise AllEgressesBlockedError(str(last_error), retry_after=last_error.retry_after or 60)
         if last_error is not None:
             raise last_error
+        if candidates:
+            retry_after = min(
+                (exit_state.retry_after() for exit_state in candidates), default=60
+            )
+            raise AllEgressesBlockedError(
+                "All exit IPs are cooling down, over budget, or waiting for the pacing slot",
+                retry_after=max(1, retry_after),
+            )
         raise AllEgressesBlockedError("No exit IP could fetch the product", retry_after=60)
 
     async def close(self) -> None:

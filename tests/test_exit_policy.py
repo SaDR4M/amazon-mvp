@@ -157,3 +157,43 @@ async def test_fetch_on_retired_exit_is_refused_without_network(tmp_path: Path) 
     with pytest.raises(AllEgressesBlockedError):
         await fetcher.fetch("https://www.amazon.ae/dp/B0CNT61VMZ")
     await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_database_state_overrides_stale_worker_cooldown(tmp_path: Path) -> None:
+    fetcher, db = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
+    usage = UsageStore(db)
+    exit_state = fetcher.exit_for_port("a")
+    assert exit_state is not None
+    exit_state.cooldown_until = time.time() + 3600
+    await usage.save_exit_state(
+        exit_state.key,
+        cooldown_until=0,
+        retired=False,
+        consecutive_blocks=0,
+        last_kind="ok",
+        last_error=None,
+    )
+    await fetcher._sync_exit_state([exit_state])
+    assert exit_state.cooldown_until == 0
+    assert exit_state.available()
+    await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_shared_exit_slot_is_atomic_across_processes(tmp_path: Path) -> None:
+    db = Database(TEST_DATABASE_URL)
+    usage = UsageStore(db)
+    try:
+        assert await usage.acquire_exit_slot("ip:203.0.113.9", 120)
+        assert not await usage.acquire_exit_slot("ip:203.0.113.9", 120)
+    finally:
+        await db.dispose()
+
+
+def test_retry_after_uses_shared_pacing_slot(tmp_path: Path) -> None:
+    fetcher, _db = _fetcher(tmp_path, [("a", "socks5h://127.0.0.1:20001")])
+    exit_state = fetcher.exit_for_port("a")
+    assert exit_state is not None
+    exit_state.next_allowed_at = time.time() + 120
+    assert 118 <= exit_state.retry_after() <= 121
