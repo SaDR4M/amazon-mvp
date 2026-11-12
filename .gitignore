@@ -10,3 +10,6 @@ config/egresses.yaml.bak
 config/xray/
 config/singbox/
 *.log
+
+# Celery Beat schedule files
+celerybeat-schedule*
