@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
@@ -11,6 +12,7 @@ from app.auth_deps import credentials_token, http_bearer
 from app.egress_config import EgressConfig
 from app.jwt_service import TokenError, verify_access
 from app.errors import ConfigValidationError, NotImplementedFeatureError
+from app.services.job_store import JobSpec
 from app.models import (
     ApiClientCreate,
     ApiClientUpdate,
@@ -540,3 +542,85 @@ async def cancel_job(job_id: str, request: Request):
     if job.get("quota_reserved"):
         await _quota(request).release(job_id)
     return await store.get(job_id)
+
+
+# ---------- product catalog ----------
+
+
+def _cache(request: Request):
+    return request.app.state.cache
+
+
+@router.get("/api/products", dependencies=[Depends(require_admin)])
+async def list_products(
+    request: Request,
+    q: str | None = Query(default=None, max_length=200),
+    stale: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    return await _cache(request).list_products(
+        query=q,
+        stale_only=stale,
+        ttl_seconds=request.app.state.settings.cache_ttl_seconds,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/api/products/{marketplace}/{asin}", dependencies=[Depends(require_admin)])
+async def product_detail(marketplace: str, asin: str, request: Request):
+    record = await _cache(request).get_record(
+        asin, marketplace, request.app.state.settings.cache_ttl_seconds
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return record
+
+
+@router.post(
+    "/api/products/{marketplace}/{asin}/refresh", dependencies=[Depends(require_admin)]
+)
+async def refresh_product(marketplace: str, asin: str, request: Request):
+    record = await _cache(request).get_record(
+        asin, marketplace, request.app.state.settings.cache_ttl_seconds
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    admin_user = getattr(request.state, "admin_user", None)
+    subject_type = "user" if admin_user else None
+    daily_quota = int(admin_user["daily_quota"]) if admin_user else 0
+    job_id = "job_" + uuid.uuid4().hex
+    reserved = False
+    if subject_type and admin_user:
+        reserved = await _quota(request).reserve(
+            subject_type, admin_user["id"], job_id, daily_quota
+        )
+        if not reserved:
+            raise HTTPException(
+                status_code=429,
+                detail="Daily product fetch quota exceeded",
+                headers={"Retry-After": "3600"},
+            )
+
+    url = record.get("canonical_url") or f"https://www.amazon.ae/dp/{asin}"
+    spec = JobSpec(
+        job_id=job_id,
+        url=url,
+        marketplace=marketplace,
+        asin=asin,
+        refresh=True,
+        owner_user_id=admin_user["id"] if admin_user else None,
+        quota_reserved=reserved,
+        max_attempts=request.app.state.settings.job_max_attempts,
+    )
+    try:
+        await request.app.state.job_store.create_jobs([spec])
+        await request.app.state.jobs.enqueue([job_id])
+    except Exception:
+        if reserved:
+            await _quota(request).release(job_id)
+        raise
+    await _cache(request).invalidate(asin, marketplace)
+    return {"job_id": job_id, "status": "queued"}

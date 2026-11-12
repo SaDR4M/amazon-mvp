@@ -66,6 +66,16 @@ class ProductService:
 
     async def _fetch_and_parse(self, parsed: ParsedUrl) -> ProductResponse:
         started = time.perf_counter()
+        await self.cache.mark_attempt(parsed.asin, parsed.marketplace)
+        try:
+            return await self._fetch_product(parsed, started)
+        except Exception as exc:  # noqa: BLE001 - persist the failure reason
+            await self.cache.mark_failure(
+                parsed.asin, parsed.marketplace, str(exc)[:1000]
+            )
+            raise
+
+    async def _fetch_product(self, parsed: ParsedUrl, started: float) -> ProductResponse:
         try:
             fetch_result = await self.fetcher.fetch(parsed.fetch_url)
         except (BlockedError, EgressBudgetExceededError):
@@ -88,6 +98,9 @@ class ProductService:
             parsed.marketplace,
             product.model_dump(),
             self.settings.cache_ttl_seconds,
+            parent_asin=product.parent_asin,
+            title=product.selected.title,
+            canonical_url=product.url,
         )
 
         if self.settings.save_raw_html:

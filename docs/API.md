@@ -491,6 +491,9 @@ GET    /admin/api/jobs/{job_id}
 POST   /admin/api/jobs/{job_id}/retry
 POST   /admin/api/jobs/{job_id}/cancel
 POST   /admin/api/jobs/sweep
+GET    /admin/api/products?q=&stale=true
+GET    /admin/api/products/{marketplace}/{asin}
+POST   /admin/api/products/{marketplace}/{asin}/refresh
 ```
 
 Product jobs are persisted in PostgreSQL and executed by Celery workers using

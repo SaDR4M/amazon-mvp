@@ -115,6 +115,33 @@ JOB_LEASE_SECONDS=300
 Set `JOB_BACKEND=inline` for tests or single-process development; it uses the
 same persistent job tables and executor without Celery.
 
+### Product catalog and freshness
+
+Products are stored in PostgreSQL with one row per `(marketplace, variant ASIN)`.
+There is no duplicate product row for repeated searches or URL forms.
+
+Each row tracks:
+
+- title, parent ASIN, canonical URL, and full JSONB payload
+- `fetched_at`, `last_attempt_at`, `last_error`, and `fetch_count`
+- Redis hot-cache entry `amz:{env}:product:v1:{marketplace}:{asin}`
+
+`CACHE_TTL_SECONDS` controls freshness (default 10 minutes). A stale product is
+a cache miss, so the next resolve queues a fresh Amazon fetch. A failed fetch
+keeps the previous payload and `fetched_at`, records `last_error`, and does not
+count against the user quota.
+
+Admin APIs:
+
+```text
+GET  /admin/api/products?q=&stale=true
+GET  /admin/api/products/{marketplace}/{asin}
+POST /admin/api/products/{marketplace}/{asin}/refresh
+```
+
+The Next.js **Products** page supports ASIN/title search, stale filtering,
+payload inspection, and manual refresh.
+
 The example proxy config points at v2rayN's local SOCKS port:
 
 ```yaml
@@ -625,7 +652,7 @@ app/
   tasks.py              resolve_product and sweep_jobs tasks
   worker.py             per-process async worker runtime
   services/            cache, jobs, product service, stats, usage, block-probe reader
-  services/cache.py    PostgreSQL + Redis product cache
+  services/cache.py    PostgreSQL catalog + Redis product cache
   services/usage.py    egress counters + persisted exit state
 ../amazon-ae-admin/    Next.js admin console (separate repo)
 config/egresses.example.yaml

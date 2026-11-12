@@ -307,12 +307,28 @@ class EgressUsage(Base):
 
 class Product(Base):
     __tablename__ = "products"
-    __table_args__ = (Index("ix_products_fetched_at", "fetched_at"),)
+    __table_args__ = (
+        Index("ix_products_fetched_at", "fetched_at"),
+        Index("ix_products_parent_asin", "parent_asin"),
+        Index("ix_products_marketplace_fetched", "marketplace", "fetched_at"),
+    )
 
     marketplace: Mapped[str] = mapped_column(String(32), primary_key=True)
     asin: Mapped[str] = mapped_column(String(16), primary_key=True)
+    parent_asin: Mapped[str | None] = mapped_column(String(16))
+    title: Mapped[str | None] = mapped_column(String(512))
+    canonical_url: Mapped[str | None] = mapped_column(String(2048))
     data: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    fetch_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
 
 
 class BlockProbeRun(Base):
