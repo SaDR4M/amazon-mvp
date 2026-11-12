@@ -188,3 +188,9 @@ def test_quota_blocks_api_but_not_account_pages(tmp_path: Path) -> None:
         assert client.get("/v1/me", headers=headers).status_code == 200
         assert client.get("/v1/usage", headers=headers).status_code == 200
         assert client.get("/v1/history", headers=headers).status_code == 200
+
+
+def test_admin_api_has_no_anonymous_loopback_bypass(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        assert client.get("/admin/api/users").status_code == 401
