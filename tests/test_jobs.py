@@ -15,8 +15,8 @@ from app.main import create_app
 from app.services.job_executor import JobExecutor, JobRetry
 from app.services.job_store import JobSpec, JobStore
 from app.services.quota import QuotaService
-from tests.db_utils import TEST_DATABASE_URL
-from tests.redis_utils import TEST_REDIS_URL
+from tests.db_utils import TEST_DATABASE_URL, TEST_POSTGRES
+from tests.redis_utils import TEST_REDIS, TEST_REDIS_URL
 
 EXAMPLE_URL = "https://www.amazon.ae/dp/B0CNT61VMZ"
 PRODUCT_FIXTURE = Path(__file__).parent / "fixtures" / "amazon_ae_product.html.gz"
@@ -40,9 +40,9 @@ class SuccessfulService:
 def _settings(**overrides) -> Settings:
     return Settings(
         _env_file=None,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         db_auto_create=True,
-        redis_url=TEST_REDIS_URL,
+        **TEST_REDIS,
         redis_key_prefix="amz:test",
         job_backend="inline",
         **overrides,
@@ -132,9 +132,9 @@ def test_celery_task_configuration() -> None:
 def test_admin_can_inspect_jobs(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         db_auto_create=True,
-        redis_url=TEST_REDIS_URL,
+        **TEST_REDIS,
         redis_key_prefix="amz:test",
         job_backend="inline",
         api_require_key=False,

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import yaml
 
+from app.config import Settings
+
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -28,16 +30,6 @@ BLOCK = (
     "challenge-container",
     "Enter the characters you see below",
 )
-DEFAULT_URLS = [
-    "https://www.amazon.ae/dp/B0CNT61VMZ",
-    "https://www.amazon.ae/dp/B0CNT2JSDH",
-    "https://www.amazon.ae/dp/B0CW96HFFY",
-    "https://www.amazon.ae/dp/B0D3F76LMK",
-    "https://www.amazon.ae/dp/B0CNVMG91X",
-    "https://www.amazon.ae/dp/B0CW8QXZ19",
-    "https://www.amazon.ae/dp/B0D3F69XSP",
-    "https://www.amazon.ae/dp/B0D3F7CDZX",
-]
 
 
 def classify(status: int, body: str) -> str:
@@ -114,17 +106,23 @@ async def fetch(entry: dict, url: str, timeout: int, cookie_dir: Path, lock: asy
 
 
 async def main() -> int:
+    settings = Settings()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/egresses.yaml")
+    parser.add_argument("--config", default=str(settings.egress_config_path))
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--timeout", type=int, default=20)
-    parser.add_argument("--out-dir", default="data/hourly_sweep")
+    parser.add_argument("--out-dir", default=str(settings.hourly_sweep_out_dir))
     args = parser.parse_args()
 
     data = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
     proxies = [e for e in data.get("egresses", []) if e.get("name") != "proxy"][:60]
     if len(proxies) != 60:
         print(f"Need exactly 60 non-local proxies, found {len(proxies)}")
+        return 2
+
+    urls = [item.strip() for item in settings.hourly_sweep_urls.split(",") if item.strip()]
+    if not urls:
+        print("Set HOURLY_SWEEP_URLS in .env", file=sys.stderr)
         return 2
 
     out_dir = Path(args.out_dir)
@@ -153,7 +151,7 @@ async def main() -> int:
         counts[result["result"]] = counts.get(result["result"], 0) + 1
 
     async def run_one(index: int, entry: dict) -> None:
-        url = DEFAULT_URLS[index % len(DEFAULT_URLS)]
+        url = urls[index % len(urls)]
         result = await fetch(entry, url, args.timeout, cookie_dir, locks[entry["name"]])
         record(result)
 

@@ -732,15 +732,17 @@ def parse_product(html: str, parsed: ParsedUrl) -> ProductResponse:
                 )
         complete = False
 
+    product_base = parsed.fetch_url.rsplit("/dp/", 1)[0]
+    variant_url = f"{product_base}/dp/{current_asin}"
     return ProductResponse(
         requested_asin=parsed.asin,
         parent_asin=parent_asin,
         marketplace=parsed.marketplace,
-        url=f"https://www.amazon.ae/dp/{current_asin}",
+        url=variant_url,
         selected=SelectedVariant(
             asin=current_asin,
             title=title,
-            url=f"https://www.amazon.ae/dp/{current_asin}",
+            url=variant_url,
             price=price,
             shipping=shipping,
             availability=availability,

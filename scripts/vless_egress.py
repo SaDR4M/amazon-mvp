@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from app.config import Settings
+
 
 def _query(url: str) -> tuple[str, dict[str, str], int, str]:
     parsed = urlparse(url)
@@ -38,7 +40,7 @@ def _query(url: str) -> tuple[str, dict[str, str], int, str]:
     return parsed.username, query, port, host
 
 
-def build_xray_config(url: str, listen_port: int) -> dict:
+def build_xray_config(url: str, listen_port: int, listen_host: str) -> dict:
     uuid, query, server_port, server = _query(url)
 
     network = query.get("type", "tcp")
@@ -73,7 +75,7 @@ def build_xray_config(url: str, listen_port: int) -> dict:
         "log": {"loglevel": "warning"},
         "inbounds": [
             {
-                "listen": "127.0.0.1",
+                "listen": listen_host,
                 "port": listen_port,
                 "protocol": "socks",
                 "settings": {"udp": False},
@@ -124,13 +126,18 @@ def main() -> int:
     parser.add_argument("--output", default="", help="Output config path")
     parser.add_argument("--run", action="store_true", help="Replace this process with xray run")
     args = parser.parse_args()
+    settings = Settings()
 
     name = args.name.strip() or f"vless-{args.port}"
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
-    output = Path(args.output) if args.output else Path("config/xray") / f"{safe_name}.json"
+    output = (
+        Path(args.output)
+        if args.output
+        else settings.vless_output_dir / f"{safe_name}.json"
+    )
 
     try:
-        config = build_xray_config(args.url, args.port)
+        config = build_xray_config(args.url, args.port, settings.local_proxy_host)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -141,7 +148,7 @@ def main() -> int:
     print("\nAdd this to config/egresses.yaml:\n")
     print("egresses:")
     print(f"  - name: {name}")
-    print(f"    proxy: socks5h://127.0.0.1:{args.port}")
+    print(f"    proxy: socks5h://{settings.local_proxy_host}:{args.port}")
     print(f"    geo: {args.geo}")
     print("    enabled: true")
     print("    min_gap_seconds: 60")

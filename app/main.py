@@ -56,8 +56,7 @@ def _build_fetcher(
     usage: UsageStore | None = None,
 ) -> Fetcher:
     if settings.fetch_backend == "mock":
-        fixture = Path("tests/fixtures/amazon_ae_product.html.gz")
-        return MockFetcher(fixture)
+        return MockFetcher(settings.mock_fixture_path)
     return CurlFetcher(settings, config_store=config_store, usage=usage)
 
 
@@ -77,7 +76,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     @asynccontextmanager
     async def lifespan(app):
         db = Database(
-            settings.database_url,
+            settings.sqlalchemy_url,
             echo=settings.db_echo,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
@@ -191,7 +190,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             {"name": "admin", "description": "Egress configuration, testing and usage history."},
         ],
         servers=[
-            {"url": "http://127.0.0.1:8000", "description": "Local development"},
+            {"url": settings.public_api_url, "description": settings.app_env},
         ],
         lifespan=lifespan,
     )
@@ -354,7 +353,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "redoc": "/redoc",
             "openapi": "/openapi.json",
             "architecture": "/architecture",
-            "admin_ui": "http://127.0.0.1:3000",
+            "admin_ui": settings.admin_ui_url,
             "admin_api": "/admin/api/overview",
             "public_api_docs": "/public-api-guide",
             "health": "/healthz",
@@ -678,7 +677,9 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     ):
         if marketplace != "amazon.ae":
             raise HTTPException(status_code=422, detail="Only amazon.ae is supported")
-        parsed = parse_amazon_url(f"https://www.amazon.ae/dp/{asin}")
+        parsed = parse_amazon_url(
+            request.app.state.settings.amazon_product_url_template.format(asin=asin)
+        )
         cached = await request.app.state.service.get_cached(parsed)
         if cached is None:
             raise HTTPException(status_code=404, detail="Product is not in cache")

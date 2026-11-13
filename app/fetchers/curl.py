@@ -37,7 +37,6 @@ from app.services.usage import UsageStore
 
 logger = logging.getLogger(__name__)
 
-HOMEPAGE = "https://www.amazon.ae/"
 DISCOVERY_TIMEOUT = 15
 
 
@@ -318,7 +317,7 @@ class ExitState:
     async def _warmup(self, port: EgressConfig) -> None:
         started = time.perf_counter()
         try:
-            status, _ = await self._curl(HOMEPAGE, port, referer=False)
+            status, _ = await self._curl(self.settings.amazon_homepage, port, referer=False)
             logger.info("exit=%s warmup status=%s", self.key, status)
         except (UpstreamError, UpstreamTimeoutError) as exc:
             logger.info("exit=%s warmup failed: %s", self.key, exc)
@@ -445,8 +444,8 @@ class CurlFetcher:
         usage: UsageStore | None = None,
     ) -> None:
         self.settings = settings
-        self.tmp_dir = Path("data/tmp")
-        self.cookie_dir = Path("data/cookies")
+        self.tmp_dir = Path(settings.tmp_dir)
+        self.cookie_dir = Path(settings.cookie_dir)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.cookie_dir.mkdir(parents=True, exist_ok=True)
         self.config_store = config_store or ConfigStore(

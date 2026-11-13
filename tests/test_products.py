@@ -9,8 +9,8 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.fetchers.mock import MockFetcher
 from app.main import create_app
-from tests.db_utils import TEST_DATABASE_URL
-from tests.redis_utils import TEST_REDIS_URL
+from tests.db_utils import TEST_DATABASE_URL, TEST_POSTGRES
+from tests.redis_utils import TEST_REDIS, TEST_REDIS_URL
 
 EXAMPLE = "https://www.amazon.ae/dp/B0CNT61VMZ"
 PRODUCT_FIXTURE = Path(__file__).parent / "fixtures" / "amazon_ae_product.html.gz"
@@ -19,9 +19,9 @@ PRODUCT_FIXTURE = Path(__file__).parent / "fixtures" / "amazon_ae_product.html.g
 def _app(tmp_path: Path):
     settings = Settings(
         _env_file=None,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         db_auto_create=True,
-        redis_url=TEST_REDIS_URL,
+        **TEST_REDIS,
         redis_key_prefix="amz:test",
         job_backend="inline",
         api_require_key=False,

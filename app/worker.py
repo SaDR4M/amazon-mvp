@@ -63,7 +63,7 @@ class WorkerRuntime:
     async def _initialize(self) -> None:
         settings = self.settings
         self.db = Database(
-            settings.database_url,
+            settings.sqlalchemy_url,
             echo=settings.db_echo,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,

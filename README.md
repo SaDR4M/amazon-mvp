@@ -49,10 +49,12 @@ worker or run **Discover exit IPs** and then restart the worker.
 The Celery worker must run on the host (not in a normal Docker network) because
 it uses the local sing-box proxy ports on `127.0.0.1`.
 
-The API uses PostgreSQL through async SQLAlchemy + `psycopg`. Set
-`DATABASE_URL` in `.env` (the example points at port 5432). The local
-development helper starts a project cluster on port 55432 and creates the
-`amazon_ae` and `amazon_ae_test` databases:
+The API uses PostgreSQL through async SQLAlchemy + `psycopg`. Configure the
+split `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, and
+`POSTGRES_PASSWORD` values in `.env`. The database name and password are
+intentionally blank in `.env.example`; fill them yourself. The local
+development helper starts a project cluster and creates the configured
+databases:
 
 ```bash
 ./scripts/dev_postgres.sh start
@@ -68,7 +70,11 @@ Redis is an optional hot cache in front of PostgreSQL. If Redis is unavailable,
 the API continues to work from PostgreSQL and idempotency is disabled.
 
 ```bash
-REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6379
+REDIS_DB=0
+REDIS_USERNAME=
+REDIS_PASSWORD=
 REDIS_ENABLED=true
 REDIS_KEY_PREFIX=amz:dev
 IDEMPOTENCY_TTL_SECONDS=86400
@@ -113,7 +119,7 @@ Product fetches run through a durable job pipeline:
 
 ```bash
 JOB_BACKEND=celery
-CELERY_BROKER_URL=redis://127.0.0.1:6379/1
+CELERY_BROKER_DB=1
 CELERY_TASK_MAX_RETRIES=2
 JOB_MAX_ATTEMPTS=3
 JOB_LEASE_SECONDS=300
@@ -625,11 +631,11 @@ global `API_KEY` env var is also still accepted.
 .venv/bin/pytest -q
 ```
 
-Tests use the PostgreSQL database at `TEST_DATABASE_URL` (default
-`postgresql+psycopg://amazon_ae:amazon_ae@127.0.0.1:55432/amazon_ae_test`) and
-Redis DB 15 at `TEST_REDIS_URL` (default `redis://127.0.0.1:6379/15`). The
-schema and Redis test DB are reset between runs. Start the local cluster first
-with `./scripts/dev_postgres.sh start`.
+Tests read `TEST_POSTGRES_*` and `TEST_REDIS_*` environment variables. They
+default to the local development cluster (`127.0.0.1:55432`, database
+`amazon_ae_test`) and Redis DB 15. The schema and Redis test DB are reset
+between runs. Start the local cluster first with
+`./scripts/dev_postgres.sh start`.
 
 The parser tests use a real Amazon.ae HTML fixture captured for ASIN
 `B0CNT61VMZ`, plus an Amazon block-page fixture.

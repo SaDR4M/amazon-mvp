@@ -13,7 +13,7 @@ from app.db.engine import Database
 from app.errors import AllEgressesBlockedError
 from app.fetchers.curl import CurlFetcher
 from app.services.usage import UsageStore
-from tests.db_utils import TEST_DATABASE_URL
+from tests.db_utils import TEST_DATABASE_URL, TEST_POSTGRES
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -78,7 +78,7 @@ async def test_curl_fetcher_success_and_block(local_server, tmp_path):
         egress_config_path=config_path,
         request_timeout_seconds=10,
         egress_cooldown_seconds=2,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         min_request_gap_seconds=0,
         max_fetch_attempts=1,
         allow_unverified_exits=True,

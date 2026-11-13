@@ -12,7 +12,7 @@ from app.errors import AllEgressesBlockedError, BlockedError
 from app.fetchers.curl import CurlFetcher
 from app.fetchers.policy import classify, cooldown_seconds
 from app.services.usage import UsageStore
-from tests.db_utils import TEST_DATABASE_URL
+from tests.db_utils import TEST_DATABASE_URL, TEST_POSTGRES
 
 PRODUCT = "<html><span id='productTitle'>Keyboard</span>" + "x" * 30000 + "</html>"
 AUTOMATED = "<html>To discuss automated access to Amazon data please contact api-services-support@amazon.com</html>"
@@ -55,7 +55,7 @@ def _fetcher(tmp_path: Path, ports: list[tuple[str, str]]) -> tuple[CurlFetcher,
     settings = Settings(
         _env_file=None,
         egress_config_path=path,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         min_request_gap_seconds=0,
         gap_jitter=0,
         block_retire_after=4,

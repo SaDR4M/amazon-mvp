@@ -37,16 +37,6 @@ from app.config import Settings
 from app.db.base import Base
 from app.db.models import BlockProbeAttempt, BlockProbeRun
 
-DEFAULT_URLS = [
-    "https://www.amazon.ae/dp/B0CNT61VMZ",
-    "https://www.amazon.ae/dp/B0CNT2JSDH",
-    "https://www.amazon.ae/dp/B0CW96HFFY",
-    "https://www.amazon.ae/dp/B0D3F76LMK",
-    "https://www.amazon.ae/dp/B0CNVMG91X",
-    "https://www.amazon.ae/dp/B0CW8QXZ19",
-    "https://www.amazon.ae/dp/B0D3F69XSP",
-    "https://www.amazon.ae/dp/B0D3F7CDZX",
-]
 BLOCK_MARKERS = (
     "api-services-support",
     "To discuss automated access to Amazon data",
@@ -99,12 +89,12 @@ def read_proxy_mapping(path: Path) -> dict[str, str | None]:
     return result
 
 
-def get_exit_ip(proxy: str | None, timeout: int = 15) -> str | None:
+def get_exit_ip(proxy: str | None, discovery_url: str, timeout: int = 15) -> str | None:
     with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as handle:
         path = Path(handle.name)
     args = [
         "curl", "-sS", "-L", "--max-time", str(timeout), "--connect-timeout", "10",
-        "-o", str(path), "-w", "%{http_code}", "https://ifconfig.me/ip",
+        "-o", str(path), "-w", "%{http_code}", discovery_url,
     ]
     if proxy:
         args[1:1] = ["--proxy", proxy]
@@ -358,7 +348,8 @@ def handle_signal(signum, _frame) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Measure Amazon block threshold and release time for one proxy.")
-    parser.add_argument("--config", default="config/egresses.yaml")
+    settings = Settings()
+    parser.add_argument("--config", default=str(settings.egress_config_path))
     parser.add_argument("--egress", default="", help="Egress name from the config")
     parser.add_argument("--proxy", default="", help="Proxy URL (overrides --egress)")
     parser.add_argument("--direct", action="store_true", help="Use a direct connection (no proxy)")
@@ -374,8 +365,8 @@ def main() -> int:
     parser.add_argument("--release-initial-delay", type=float, default=60.0, help="Seconds before first release probe")
     parser.add_argument("--release-interval", type=float, default=300.0, help="Seconds between release probes")
     parser.add_argument("--max-wait", type=float, default=6 * 3600, help="Max seconds to wait for release")
-    parser.add_argument("--database-url", default=Settings().database_url)
-    parser.add_argument("--out-dir", default="data/block_probe")
+    parser.add_argument("--database-url", default=settings.sqlalchemy_url)
+    parser.add_argument("--out-dir", default=str(settings.block_probe_out_dir))
     parser.add_argument("--yes", action="store_true", help="Confirm this deliberately triggers Amazon blocking")
     args = parser.parse_args()
 
@@ -396,7 +387,10 @@ def main() -> int:
     if args.urls:
         urls.extend(part.strip() for part in args.urls.split(",") if part.strip())
     if not urls:
-        urls = list(DEFAULT_URLS)
+        urls = [item.strip() for item in settings.block_probe_urls.split(",") if item.strip()]
+    if not urls:
+        print("Set BLOCK_PROBE_URLS in .env or pass --urls", file=sys.stderr)
+        return 2
 
     proxy = args.proxy or None
     egress_name = args.egress or "direct"
@@ -440,7 +434,7 @@ def main() -> int:
     if args.start_delay > 0:
         print(f"waiting {args.start_delay:.0f}s before the first request", flush=True)
         sleep_interruptible(args.start_delay)
-    exit_ip_start = get_exit_ip(proxy)
+    exit_ip_start = get_exit_ip(proxy, discovery_url=settings.exit_discovery_url)
     print(f"exit_ip_start={exit_ip_start or 'unknown'}", flush=True)
 
     attempts: list[dict] = []
@@ -550,7 +544,7 @@ def main() -> int:
                     break
                 sleep_interruptible(args.release_interval)
 
-            exit_ip_end = get_exit_ip(proxy)
+            exit_ip_end = get_exit_ip(proxy, discovery_url=settings.exit_discovery_url)
             block_duration = None
             if released_at and first_block_at:
                 try:
@@ -573,7 +567,7 @@ def main() -> int:
                 flush=True,
             )
         else:
-            exit_ip_end = get_exit_ip(proxy)
+            exit_ip_end = get_exit_ip(proxy, discovery_url=settings.exit_discovery_url)
             database.update_run(run_id, exit_ip_end=exit_ip_end)
     except Exception as exc:  # noqa: BLE001 - preserve partial results
         status = "error"

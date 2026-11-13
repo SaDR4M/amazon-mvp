@@ -24,10 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-DEFAULT_PROFILE = Path.home() / ".config/sing-box/profiles/04aedf75-bdc4-4e16-93b9-372407877892.json"
-DEFAULT_OUT = ROOT / "config/singbox/sadra.json"
-DEFAULT_EGRESSES = ROOT / "config/egresses.yaml"
-DEFAULT_START_PORT = 10001
+from app.config import Settings
+
 SUPPORTED_TYPES = {"snell", "anytls"}
 
 
@@ -66,7 +64,12 @@ def select_outbounds(profile: dict) -> list[tuple[dict, str, str, str | None]]:
     return selected
 
 
-def build_config(profile: dict, selected: list[tuple[dict, str, str, str | None]], start_port: int) -> tuple[dict, list[dict]]:
+def build_config(
+    profile: dict,
+    selected: list[tuple[dict, str, str, str | None]],
+    start_port: int,
+    listen_host: str,
+) -> tuple[dict, list[dict]]:
     inbounds = []
     outbounds = []
     rules = []
@@ -78,7 +81,7 @@ def build_config(profile: dict, selected: list[tuple[dict, str, str, str | None]
             {
                 "type": "mixed",
                 "tag": inbound_tag,
-                "listen": "127.0.0.1",
+                "listen": listen_host,
                 "listen_port": port,
             }
         )
@@ -87,7 +90,7 @@ def build_config(profile: dict, selected: list[tuple[dict, str, str, str | None]
         egresses.append(
             {
                 "name": name,
-                "proxy": f"socks5h://127.0.0.1:{port}",
+                "proxy": f"socks5h://{listen_host}:{port}",
                 "geo": geo,
                 "enabled": True,
                 "min_gap_seconds": 120,
@@ -153,17 +156,24 @@ def merge_egresses(path: Path, local_name: str, local_proxy: str, generated: lis
 
 
 def main() -> int:
+    settings = Settings()
     parser = argparse.ArgumentParser(description="Import Snell/AnyTLS outbounds as local proxies.")
-    parser.add_argument("--profile", default=str(DEFAULT_PROFILE))
-    parser.add_argument("--output", default=str(DEFAULT_OUT))
-    parser.add_argument("--egresses", default=str(DEFAULT_EGRESSES))
-    parser.add_argument("--start-port", type=int, default=DEFAULT_START_PORT)
+    parser.add_argument(
+        "--profile",
+        default=str(settings.singbox_profile_path) if settings.singbox_profile_path else None,
+    )
+    parser.add_argument("--output", default=str(settings.singbox_config_path))
+    parser.add_argument("--egresses", default=str(settings.egress_config_path))
+    parser.add_argument("--start-port", type=int, default=settings.singbox_start_port)
     parser.add_argument("--local-name", default="proxy")
-    parser.add_argument("--local-proxy", default="socks5h://127.0.0.1:10808")
+    parser.add_argument("--local-proxy", default=settings.singbox_local_proxy)
     parser.add_argument("--no-merge", action="store_true", help="Only generate the sing-box config")
     parser.add_argument("--run", action="store_true", help="Start sing-box after validation")
     args = parser.parse_args()
 
+    if not args.profile:
+        print("Set SINGBOX_PROFILE in .env or pass --profile", file=sys.stderr)
+        return 2
     profile_path = Path(args.profile)
     if not profile_path.exists():
         print(f"Profile not found: {profile_path}", file=sys.stderr)
@@ -174,7 +184,9 @@ def main() -> int:
         print("No Snell/AnyTLS outbounds with a country flag found.", file=sys.stderr)
         return 2
 
-    config, generated = build_config(profile, selected, args.start_port)
+    config, generated = build_config(
+        profile, selected, args.start_port, settings.local_proxy_host
+    )
     output = Path(args.output)
     write_private(output, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
     print(f"wrote {output} ({len(selected)} proxies, ports {args.start_port}-{args.start_port + len(selected) - 1})")
@@ -183,9 +195,7 @@ def main() -> int:
         merged = merge_egresses(Path(args.egresses), args.local_name, args.local_proxy, generated)
         print(f"wrote {args.egresses} ({len(merged)} proxy entries)")
 
-    binary = Path.home() / ".local/share/v2rayN/bin/sing_box/sing-box"
-    if not binary.exists():
-        binary = Path("sing-box")
+    binary = Path(settings.singbox_bin)
     check = subprocess.run(
         [str(binary), "check", "-c", str(output)],
         capture_output=True,
@@ -197,7 +207,7 @@ def main() -> int:
     print("sing-box check: OK")
 
     if args.run:
-        log = ROOT / "data/singbox-sadra.log"
+        log = settings.singbox_log_path
         log.parent.mkdir(parents=True, exist_ok=True)
         process = subprocess.Popen(
             [str(binary), "run", "-c", str(output)],

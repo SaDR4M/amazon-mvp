@@ -604,7 +604,9 @@ async def refresh_product(marketplace: str, asin: str, request: Request):
                 headers={"Retry-After": "3600"},
             )
 
-    url = record.get("canonical_url") or f"https://www.amazon.ae/dp/{asin}"
+    url = record.get("canonical_url") or request.app.state.settings.amazon_product_url_template.format(
+        asin=asin
+    )
     spec = JobSpec(
         job_id=job_id,
         url=url,

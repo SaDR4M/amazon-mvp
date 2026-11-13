@@ -13,8 +13,8 @@ from app.errors import ConfigConflictError, ConfigValidationError
 from app.fetchers.curl import CurlFetcher
 from app.main import create_app
 from app.services.usage import UsageStore
-from tests.db_utils import TEST_DATABASE_URL
-from tests.redis_utils import TEST_REDIS_URL
+from tests.db_utils import TEST_DATABASE_URL, TEST_POSTGRES
+from tests.redis_utils import TEST_REDIS, TEST_REDIS_URL
 
 
 def test_config_store_crud_and_backup(tmp_path: Path) -> None:
@@ -82,10 +82,10 @@ async def test_usage_store_records_today_and_history() -> None:
 def test_admin_api_crud(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         db_auto_create=True,
         job_backend="inline",
-        redis_url=TEST_REDIS_URL,
+        **TEST_REDIS,
         redis_key_prefix="amz:test",
         idempotency_ttl_seconds=60,
         api_require_key=False,
@@ -154,7 +154,7 @@ async def test_curl_fetcher_dynamic_egress_reload(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
         egress_config_path=config_path,
-        database_url=TEST_DATABASE_URL,
+        **TEST_POSTGRES,
         min_request_gap_seconds=0,
     )
     fetcher = CurlFetcher(settings, config_store=store, usage=usage)

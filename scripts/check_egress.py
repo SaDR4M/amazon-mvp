@@ -9,7 +9,8 @@ from pathlib import Path
 
 import yaml
 
-DEFAULT_URL = "https://www.amazon.ae/dp/B0CNT61VMZ"
+from app.config import Settings
+
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -68,9 +69,10 @@ def run_curl(proxy: str | None, url: str, timeout: int) -> tuple[int, float, int
 
 
 def main() -> int:
+    settings = Settings()
     parser = argparse.ArgumentParser(description="Validate local proxy egresses.")
-    parser.add_argument("--config", default="config/egresses.yaml")
-    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--config", default=str(settings.egress_config_path))
+    parser.add_argument("--url", default=settings.admin_test_url)
     parser.add_argument("--timeout", type=int, default=45)
     parser.add_argument("--name", default="", help="Check only this proxy name")
     parser.add_argument("--all", action="store_true", help="Check all proxies (sends one Amazon request each)")
