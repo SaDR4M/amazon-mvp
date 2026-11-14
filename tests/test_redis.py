@@ -94,6 +94,7 @@ def test_redis_unavailable_falls_back_to_postgres(tmp_path: Path) -> None:
         _env_file=None,
         **TEST_POSTGRES,
         db_auto_create=True,
+        jwt_secret="test-jwt-secret",
         job_backend="inline",
         redis_host="127.0.0.1",
         redis_port=6399,

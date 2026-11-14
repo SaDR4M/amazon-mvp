@@ -75,6 +75,10 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
 
     @asynccontextmanager
     async def lifespan(app):
+        if not settings.jwt_secret:
+            raise RuntimeError(
+                "JWT_SECRET is not configured. Set a strong JWT_SECRET in .env before starting the API."
+            )
         db = Database(
             settings.sqlalchemy_url,
             echo=settings.db_echo,

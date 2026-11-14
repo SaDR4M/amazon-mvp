@@ -21,6 +21,7 @@ def _app(tmp_path: Path):
         _env_file=None,
         **TEST_POSTGRES,
         db_auto_create=True,
+        jwt_secret="test-jwt-secret",
         **TEST_REDIS,
         redis_key_prefix="amz:test",
         job_backend="inline",

@@ -84,6 +84,7 @@ def test_admin_api_crud(tmp_path: Path) -> None:
         _env_file=None,
         **TEST_POSTGRES,
         db_auto_create=True,
+        jwt_secret="test-jwt-secret",
         job_backend="inline",
         **TEST_REDIS,
         redis_key_prefix="amz:test",
