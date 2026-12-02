@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .env
+*.swp
+bin/
 data/
 config/egresses.yaml
 config/egresses.yaml.bak
