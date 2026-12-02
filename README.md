@@ -209,7 +209,7 @@ proxy, that exit IP is flagged; rotate to another exit IP and wait for the coold
 
 The frontend is a separate repository at `../amazon-ae-admin`. It is a Next.js
 16 console with JWT sign-in, role-based navigation, Overview, API analytics,
-Users & tokens, Proxies, Exit IPs, Proxy usage, Block lab, plus personal
+Users & tokens, Proxies, Exit IPs, Proxy usage, API tester, Block lab, plus personal
 Dashboard, Request history, and My tokens pages for every signed-in user. It
 proxies `/api/*` to the FastAPI admin API and `/auth/*` + `/v1/*` to the
 corresponding backend routes.
@@ -312,9 +312,20 @@ Not every imported outbound is healthy; check individual proxies with:
 
 ### Block lab
 
-The admin page also shows read-only results from `scripts/block_probe.py`.
-That script deliberately drives one proxy until Amazon blocks it, then probes
-until the block clears:
+The admin page runs two timed load tests in-process (no cache) and shows the
+results. Each test uses real Amazon fetches through the proxy pool, so it
+consumes daily budgets and may trigger cooldowns:
+
+- **Latency · 5 minutes** — sequential successful fetches; reports average,
+  p50 and p95 response time.
+- **Throughput · 1 hour** — sustained fetches at a target rate (max 30/min);
+  reports hourly success and a daily projection capped by the exit-IP budgets.
+
+Only one timed test can run at once, and it can be stopped from the UI.
+
+The page also shows read-only results from `scripts/block_probe.py`. That
+script deliberately drives one proxy until Amazon blocks it, then probes until
+the block clears:
 
 ```bash
 .venv/bin/python scripts/block_probe.py \
@@ -585,11 +596,12 @@ global `API_KEY` env var is also still accepted.
 
 ## Behaviour and limits
 
-- **One page per request.** The variant list comes from the page's
+- **One page per normal request.** The variant list comes from the page's
   `twister` data; selected price/images come from the same page. No child fetches.
-- **Variant options are free.** Labels/ASINs and swatch thumbnails are parsed from
-  the page. Per-variant prices and full images would require one child page per
-  variant; `enrich_variants=true` returns `501` for now.
+- **Variant enrichment is opt-in.** `enrich_variants=true` fetches each
+  non-selected variant page (up to 10, 3 concurrent) to fill that variant's
+  `price`, `image` and `availability`. It is N+1 fetches and noticeably slower;
+  results are cached for 10 minutes and the selected variant is always free.
 - **Shipping and Prime:** the selected page returns delivery location, free/paid
   shipping, delivery estimate, standard/express options, and Prime eligibility.
   Prime comes from the product-level `isPrime` flag or product-scoped badges; it
@@ -620,10 +632,10 @@ global `API_KEY` env var is also still accepted.
   Cache hits bypass this limit.
 - **Unverified exits:** if exit-IP discovery fails, that proxy is skipped by
   default (`ALLOW_UNVERIFIED_EXITS=false`) so dead ports do not add latency.
-- **Not implemented:** short links (`amzn.to`), other marketplaces, and
-  background variant enrichment. Product jobs are persistent Celery jobs with
-  retry/dead-letter handling; products, usage, and job attempts live in
-  PostgreSQL.
+- **Not implemented:** short links (`amzn.to`) and other marketplaces.
+  Variant enrichment is available via `enrich_variants=true`. Product jobs are
+  persistent Celery jobs with retry/dead-letter handling; products, usage, and
+  job attempts live in PostgreSQL.
 
 ## Tests
 
@@ -711,5 +723,5 @@ tests/fixtures/        real product page + block page
 1. Open the Next.js admin at `http://127.0.0.1:3000`, add your local proxy ports, and test each one.
 2. Run `scripts/check_egress.py` until you have 3+ healthy proxies.
 3. Start `./run.sh` and resolve 20 real product URLs.
-4. If a single page is not enough, add background variant enrichment as a
-   separate low-priority queue — never inside the 5–6 second request path.
+4. Use `enrich_variants=true` only when per-variant prices matter; it adds one
+   fetch per variant and is best run as a background/async job.

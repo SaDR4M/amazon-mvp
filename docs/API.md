@@ -99,12 +99,16 @@ available variant options.
 
 ### Request
 
+> **Per-variant prices:** set `enrich_variants: true`. This fetches each
+> non-selected variant page (max 10, 3 concurrent) and fills each variant's
+> `price`, `image` and `availability`. It is N+1 fetches and noticeably slower.
+
 ```json
 {
   "url": "https://www.amazon.ae/dp/B0CNT61VMZ",
   "wait_ms": 25000,
   "refresh": false,
-  "enrich_variants": false
+  "enrich_variants": true
 }
 ```
 
@@ -113,7 +117,7 @@ available variant options.
 | `url` | string | yes | Full `amazon.ae` product URL. `/dp/ASIN`, `/gp/product/ASIN`, `/gp/aw/d/ASIN`, and `?asin=...` are supported. Short `amzn.to` links are not. |
 | `wait_ms` | integer | no | Wait before returning `202`. Default `25000`, max `55000`. `0` returns a job immediately. |
 | `refresh` | boolean | no | Bypass the 10-minute cache. Default `false`. |
-| `enrich_variants` | boolean | no | Must be `false`; `true` returns `501` in this MVP. |
+| `enrich_variants` | boolean | no | Fill per-variant `price`, `image` and `availability` with one fetch per non-selected variant (max 10, 3 concurrent). Adds latency and proxy usage. |
 
 ### Response `200`
 
@@ -201,19 +205,27 @@ available variant options.
         "discount_percent": 33.0
       },
       "image": "https://m.media-amazon.com/images/I/61EtsD0mfLL._AC_SX679_.jpg",
+      "availability": "In Stock",
       "selected": true
     },
     {
       "asin": "B0CNT2JSDH",
       "attributes": {"Color": "Green", "Size": "LEOBOG Reaper Switch"},
       "swatch_image_url": "https://m.media-amazon.com/images/I/41by44iYH6L._SS64_.jpg",
-      "price": null,
-      "image": null,
+      "price": {
+        "amount": "210.00",
+        "currency": "AED",
+        "list_amount": null,
+        "discount_amount": null,
+        "discount_percent": null
+      },
+      "image": "https://m.media-amazon.com/images/I/61Q6nL6hSXL._AC_SX679_.jpg",
+      "availability": "In Stock",
       "selected": false
     }
   ],
   "variant_options_complete": true,
-  "enrichment": "none",
+  "enrichment": "variants",
   "fetched_at": "2026-11-11T10:00:00+00:00",
   "cache_hit": false,
   "latency_ms": 5900
@@ -424,7 +436,6 @@ Public; no authentication required.
 | 404 | `PRODUCT_NOT_FOUND` | Amazon returned 404, or ASIN not cached |
 | 422 | `INVALID_URL` | URL has no ASIN, is empty/too long, or is a short link |
 | 422 | `UNSUPPORTED_MARKETPLACE` | Host is not `amazon.ae` |
-| 501 | `NOT_IMPLEMENTED` | `enrich_variants=true` |
 | 502 | `PARSE_ERROR` | Page fetched but expected product fields were missing |
 | 502 | `UPSTREAM_ERROR` | curl/Amazon upstream failure |
 | 503 | `BLOCKED` | A single egress was blocked |
@@ -463,6 +474,9 @@ DELETE /admin/api/egresses/{name}
 POST   /admin/api/egresses/{name}/test
 GET    /admin/api/usage?days=7
 GET    /admin/api/block-probes?limit=20
+GET    /admin/api/load-probes?limit=20
+POST   /admin/api/load-probes
+POST   /admin/api/load-probes/{run_id}/stop
 GET    /admin/api/exits
 POST   /admin/api/exits/{key}/reset
 POST   /admin/api/discover
@@ -519,6 +533,25 @@ exit IP behind every configured proxy.
 block time, release time, block duration, and per-attempt classifications.
 Methodology: [`BLOCK_TEST.md`](./BLOCK_TEST.md).
 
+Timed load probes are started from the admin UI or with:
+
+```bash
+# 5-minute successful-fetch latency sample (no cache)
+curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind":"latency"}'
+
+# 1-hour throughput test at 20 requests/minute
+curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind":"throughput","requests_per_minute":20}'
+```
+
+`GET /admin/api/load-probes` returns runs and attempts; a run has
+`status`, `total_requests`, `successes`, `blocks`, `errors`,
+`avg_latency_ms`, `p50_latency_ms`, `p95_latency_ms`, and, for throughput
+tests, `projected_daily` plus `pool_daily_cap`.
+
 Add an egress:
 
 ```bash
@@ -548,18 +581,20 @@ Only loopback/private proxy hosts are accepted by default
 
 ## Behaviour and limits
 
-- **One page per request.** Variant options are parsed from the page's twister
-  data. Unselected variant prices/images require child fetches and are not part
-  of this MVP.
+- **One page per normal request.** Variant options are parsed from the page's
+  twister data. Set `enrich_variants=true` to fetch each non-selected variant
+  page (max 10, 3 concurrent) and fill its `price`, `image` and `availability`;
+  this is optional, N+1, and cached for 10 minutes.
 - **Price/availability depend on egress location.** A non-UAE egress can show
   "Currently unavailable" or international-shipping pricing. Use a UAE egress
   for UAE-local prices.
-- **Latency target:** 5–6 seconds on a healthy egress. A live test fetched a
-  full page in ~5.7 s; parsing adds ~0.15 s. Cold/blocked cases return `202` or
-  `503`.
-- **Blocking:** Amazon's automated-access page is detected; the egress is put
-  into cooldown (30 min default). The next egress is tried. Keep 3–5 healthy
-  egresses and a 10–15 s per-egress gap.
+- **Latency target:** ~3–5 seconds on a healthy egress. A live test fetched a
+  full page in ~3.5 s; parsing adds ~0.15 s. Cold/blocked cases return `202` or
+  `503`, and `enrich_variants=true` adds one fetch per variant.
+- **Blocking:** Amazon's automated-access page is detected; the exit IP enters
+  the cooldown ladder **15 min → 1 h → 6 h → 24 h** (captcha at least 6 h) and
+  is retired after four consecutive blocks. The next exit is tried. Use the
+  default **120 s per-exit gap** with jitter.
 - **Cache:** 10 minutes per ASIN. `refresh=true` bypasses it.
 - **Jobs:** persistent Celery jobs with Redis broker, PostgreSQL state, retries,
   leases, and dead-letter status. Cache and usage: PostgreSQL + Redis.

@@ -19,7 +19,8 @@ from app.api_auth import require_api_client
 from app.auth_routes import router as auth_router
 from app.config import Settings
 from app.db.engine import Database
-from app.errors import AppError, NotImplementedFeatureError
+from app.marketplaces import MARKETPLACES
+from app.errors import AppError
 from app.fetchers.base import Fetcher
 from app.fetchers.curl import CurlFetcher
 from app.fetchers.mock import MockFetcher
@@ -41,6 +42,7 @@ from app.services.idempotency import IdempotencyStore
 from app.services.job_dispatch import CeleryDispatcher, InlineDispatcher
 from app.services.job_executor import JobExecutor
 from app.services.job_store import JobSpec, JobStore, job_owned_by
+from app.services.load_probe import LoadProbeManager
 from app.services.product import ProductService
 from app.services.quota import QuotaService
 from app.services.redis_cache import RedisCache
@@ -127,6 +129,8 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         if initialize is not None:
             await initialize()
         service = ProductService(active_fetcher, cache, stats, settings)
+        load_probes = LoadProbeManager(db, active_fetcher, settings)
+        await load_probes.initialize()
         job_store = JobStore(db)
         job_executor = JobExecutor(service, job_store, quota, settings)
         if settings.job_backend == "inline":
@@ -142,6 +146,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.api_store = api_store
         app.state.auth_store = auth_store
         app.state.block_probes = block_probes
+        app.state.load_probes = load_probes
         app.state.quota = quota
         app.state.config_store = config_store
         app.state.stats = stats
@@ -162,6 +167,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             yield
         finally:
             await jobs.close()
+            await load_probes.close()
             await active_fetcher.close()
             await auth_store.close()
             await api_store.close()
@@ -239,7 +245,10 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         fields = (
             "job_id",
             "status",
+            "marketplace",
             "url",
+            "refresh",
+            "enrich_variants",
             "created_at",
             "started_at",
             "finished_at",
@@ -342,6 +351,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                         latency_ms=int((time.perf_counter() - started) * 1000),
                         asin=response.headers.get("X-ASIN") if response is not None else None,
                         cache_hit=bool(response is not None and response.headers.get("X-Cache") == "HIT"),
+                        marketplace=response.headers.get("X-Marketplace") if response is not None else None,
                     )
                 except Exception:  # noqa: BLE001 - tracking must not break API responses
                     logger.exception("failed to record API usage")
@@ -518,7 +528,8 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             "Returns 200 when the fetch finishes within `wait_ms`; otherwise returns "
             "202 with a `job_id` that can be polled via `/v1/jobs/{job_id}`.\n\n"
             "Set `wait_ms=0` to always return a job immediately. "
-            "`enrich_variants=true` is not implemented and returns 501."
+            "`enrich_variants=true` fills per-variant prices with one fetch per variant "
+            f"(max {settings.variant_enrichment_max})."
         ),
         responses={
             200: {"description": "Product resolved (cache hit or fresh fetch)."},
@@ -552,24 +563,24 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             )
 
         async def run() -> tuple[int, dict[str, Any], dict[str, str]]:
-            if payload.enrich_variants:
-                raise NotImplementedFeatureError(
-                    "Variant price/image enrichment is intentionally not part of the MVP. "
-                    "Fetch the selected variant URL instead."
-                )
-
             parsed = parse_amazon_url(payload.url)
             service: ProductService = request.app.state.service
             stats: Stats = request.app.state.stats
 
             if not payload.refresh:
                 cached = await service.get_cached(parsed)
-                if cached is not None:
+                if cached is not None and (
+                    not payload.enrich_variants or cached.enrichment != "none"
+                ):
                     stats.cache_hits += 1
                     return (
                         200,
                         _product_json(cached),
-                        {"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
+                        {
+                            "X-Cache": "HIT",
+                            "X-ASIN": cached.requested_asin,
+                            "X-Marketplace": parsed.marketplace,
+                        },
                     )
 
             job_id = uuid.uuid4().hex
@@ -586,6 +597,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                 marketplace=parsed.marketplace,
                 asin=parsed.asin,
                 refresh=payload.refresh,
+                enrich_variants=payload.enrich_variants,
                 owner_user_id=client.get("user_id"),
                 owner_client_id=(
                     client.get("client_id")
@@ -619,12 +631,16 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
                     {
                         "X-Cache": "MISS",
                         "X-ASIN": result.get("requested_asin") or parsed.asin,
+                        "X-Marketplace": job.get("marketplace") or parsed.marketplace,
                     },
                 )
             if job["status"] in {"failed", "dead", "cancelled"}:
                 raise _job_error(job)
 
-            return 202, _job_payload(job), {"Location": f"/v1/jobs/{job_id}"}
+            return 202, _job_payload(job), {
+                "Location": f"/v1/jobs/{job_id}",
+                "X-Marketplace": job.get("marketplace") or parsed.marketplace,
+            }
 
         try:
             status_code, body, headers = await run()
@@ -677,13 +693,15 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     async def get_product(
         asin: str,
         request: Request,
-        marketplace: str = Query(default="amazon.ae", description="Only amazon.ae is supported."),
+        marketplace: str = Query(default="amazon.ae"),
     ):
-        if marketplace != "amazon.ae":
-            raise HTTPException(status_code=422, detail="Only amazon.ae is supported")
-        parsed = parse_amazon_url(
-            request.app.state.settings.amazon_product_url_template.format(asin=asin)
-        )
+        market = MARKETPLACES.get(marketplace)
+        if market is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported marketplace '{marketplace}'.",
+            )
+        parsed = parse_amazon_url(market.product_url(asin))
         cached = await request.app.state.service.get_cached(parsed)
         if cached is None:
             raise HTTPException(status_code=404, detail="Product is not in cache")
@@ -691,7 +709,11 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         return JSONResponse(
             status_code=200,
             content=_product_json(cached),
-            headers={"X-Cache": "HIT", "X-ASIN": cached.requested_asin},
+            headers={
+                "X-Cache": "HIT",
+                "X-ASIN": cached.requested_asin,
+                "X-Marketplace": parsed.marketplace,
+            },
         )
 
     @router.post(

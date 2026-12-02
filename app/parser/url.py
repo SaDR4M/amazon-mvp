@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
 from app.errors import InvalidUrlError, UnsupportedMarketplaceError
+from app.marketplaces import MARKETPLACES, marketplace_for_host, supported_marketplaces
 
-ALLOWED_HOSTS = {"amazon.ae", "www.amazon.ae", "m.amazon.ae"}
 ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 
 PATH_PATTERNS = (
@@ -16,11 +16,6 @@ PATH_PATTERNS = (
     re.compile(r"/exec/obidos/ASIN/([A-Z0-9]{10})(?:/|$)", re.IGNORECASE),
     re.compile(r"/o/ASIN/([A-Z0-9]{10})(?:/|$)", re.IGNORECASE),
 )
-
-MARKETPLACES = {
-    "amazon.ae": {"code": "AE", "currency": "AED", "domain": "www.amazon.ae"},
-}
-
 
 @dataclass(frozen=True)
 class ParsedUrl:
@@ -67,27 +62,27 @@ def parse_amazon_url(raw_url: str) -> ParsedUrl:
     host = (parsed.hostname or "").lower()
     if host in {"amzn.to", "a.co", "amzn.eu"}:
         raise InvalidUrlError(
-            "Short Amazon links are not supported yet. Open the link and paste the full amazon.ae URL."
-        )
-    if host not in ALLOWED_HOSTS:
-        raise UnsupportedMarketplaceError(
-            f"Unsupported host '{host}'. This MVP supports amazon.ae only."
+            "Short Amazon links are not supported yet. Open the link and paste the full marketplace URL."
         )
 
-    marketplace = "amazon.ae"
+    marketplace = marketplace_for_host(host)
+    if marketplace is None:
+        raise UnsupportedMarketplaceError(
+            f"Unsupported host '{host}'. Supported marketplaces: {supported_marketplaces()}."
+        )
+
     asin = _extract_asin(parsed.path, parsed.query)
     if not asin:
         raise InvalidUrlError(
             "Could not find a 10-character ASIN in the URL. Expected a /dp/ASIN or /gp/product/ASIN URL."
         )
 
-    info = MARKETPLACES[marketplace]
-    canonical_url = f"https://{info['domain']}/dp/{asin}"
+    canonical_url = marketplace.product_url(asin)
     return ParsedUrl(
         original_url=raw_url,
         asin=asin,
-        marketplace=marketplace,
-        currency=info["currency"],
+        marketplace=marketplace.code,
+        currency=marketplace.currency,
         canonical_url=canonical_url,
         fetch_url=canonical_url,
     )

@@ -23,7 +23,7 @@ PRODUCT_FIXTURE = Path(__file__).parent / "fixtures" / "amazon_ae_product.html.g
 
 
 class FailingService:
-    async def resolve(self, url: str, refresh: bool = False):
+    async def resolve(self, url: str, refresh: bool = False, enrich_variants: bool = False):
         raise UpstreamError("simulated upstream failure")
 
 
@@ -33,7 +33,7 @@ class FakeProduct:
 
 
 class SuccessfulService:
-    async def resolve(self, url: str, refresh: bool = False):
+    async def resolve(self, url: str, refresh: bool = False, enrich_variants: bool = False):
         return FakeProduct()
 
 
@@ -179,7 +179,7 @@ async def test_retry_waits_for_egress_pacing_gate() -> None:
     from app.errors import AllEgressesBlockedError
 
     class PacingService:
-        async def resolve(self, url: str, refresh: bool = False):
+        async def resolve(self, url: str, refresh: bool = False, enrich_variants: bool = False):
             raise AllEgressesBlockedError("pacing", retry_after=120)
 
     db = Database(TEST_DATABASE_URL)

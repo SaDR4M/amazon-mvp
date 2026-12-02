@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import re
 from datetime import datetime, timezone
@@ -142,7 +143,97 @@ def _pretty_dimension(key: str) -> str:
     return key.replace("_", " ").title()
 
 
+_IMAGE_ID_RE = re.compile(r"/images/I/([A-Za-z0-9+_-]+)")
+
+
+def _image_id(url: str) -> str:
+    """Return the base image id (before Amazon's resize suffix), or the URL."""
+    match = _IMAGE_ID_RE.search(url)
+    return match.group(1) if match else url
+
+
+def _largest_variant(url: str) -> str:
+    """Strip Amazon's resize suffix so we keep the original, full-size image.
+
+    '.../I/abc._AC_SX679_.jpg' -> '.../I/abc.jpg'
+    """
+    match = re.match(r"^(.*?/images/I/[A-Za-z0-9+_-]+)(?:\..*)?(\.\w+)$", url)
+    if match:
+        return match.group(1) + match.group(2)
+    return url
+
+
+def _dedupe_images(urls: list[str]) -> list[str]:
+    """Keep the first URL per base image id, preserving order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for url in urls:
+        url = (url or "").strip()
+        if not url:
+            continue
+        key = _image_id(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(url)
+    return result
+
+
+def _extract_color_images(soup: BeautifulSoup) -> list[str]:
+    """Pull full-resolution images from the colorImages gallery blob.
+
+    The main ``#landingImage`` ``data-a-dynamic-image`` only carries the
+    currently selected photo at many pixel sizes, so the distinct gallery
+    lives in the ``colorImages`` JS data (each entry has a ``hiRes`` URL).
+    """
+    for script in soup.find_all("script"):
+        text = script.string or script.get_text() or ""
+        if "colorImages" not in text:
+            continue
+        match = re.search(r"parseJSON\('(\[.*?\])'\)", text, re.DOTALL)
+        if not match:
+            continue
+        try:
+            data = json.loads(html.unescape(match.group(1)))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, list):
+            continue
+        urls = [
+            entry["hiRes"]
+            for entry in data
+            if isinstance(entry, dict) and isinstance(entry.get("hiRes"), str)
+        ]
+        if urls:
+            return urls
+    return []
+
+
 def _extract_images(soup: BeautifulSoup) -> list[str]:
+    # 1. Distinct full-resolution gallery from the colorImages blob.
+    urls = _extract_color_images(soup)
+    if urls:
+        return _dedupe_images(urls)[:10]
+
+    # 2. Full-resolution images from data-old-hires attributes.
+    urls = [
+        value
+        for node in soup.select("[data-old-hires]")
+        if isinstance((value := node.get("data-old-hires")), str)
+    ]
+    if urls:
+        return _dedupe_images(urls)[:10]
+
+    # 3. Alt-image thumbnails, reconstructed to their largest variant.
+    alt_images = soup.select_one("#altImages")
+    if alt_images is not None:
+        urls = [_largest_variant(img.get("src") or "") for img in alt_images.select("img")]
+        urls = [url for url in urls if url]
+        if urls:
+            return _dedupe_images(urls)[:10]
+
+    # 4. Landing image: dedupe the dynamic-image map by base id, keep the
+    #    highest-resolution variant of each.
     image = soup.select_one("#landingImage")
     if image is None:
         return []
@@ -153,17 +244,22 @@ def _extract_images(soup: BeautifulSoup) -> list[str]:
         except json.JSONDecodeError:
             mapping = {}
         if isinstance(mapping, dict):
-            ordered = sorted(
-                mapping.items(),
-                key=lambda item: (item[1][0] * item[1][1]) if isinstance(item[1], list) else 0,
-                reverse=True,
-            )
-            urls: list[str] = []
-            for url, _ in ordered:
-                if url not in urls:
-                    urls.append(url)
-            if urls:
-                return urls[:10]
+            best: dict[str, tuple[int, str]] = {}
+            for url, dims in mapping.items():
+                area = (
+                    dims[0] * dims[1]
+                    if isinstance(dims, list) and len(dims) >= 2
+                    else 0
+                )
+                key = _image_id(url)
+                if key not in best or area > best[key][0]:
+                    best[key] = (area, url)
+            ordered = [
+                url for _, url in sorted(best.values(), key=lambda item: item[0], reverse=True)
+            ]
+            if ordered:
+                return ordered[:10]
+
     for attribute in ("data-old-hires", "src"):
         value = image.get(attribute)
         if value:
@@ -475,6 +571,7 @@ def _build_variant_options(
     current_asin: str,
     selected_price: Money | None,
     selected_image: str | None,
+    selected_availability: str | None = None,
 ) -> tuple[list[VariantOption], dict[str, str]]:
     options: list[VariantOption] = []
     selected_attributes: dict[str, str] = {}
@@ -509,6 +606,7 @@ def _build_variant_options(
                 swatch_image_url=swatch_image,
                 price=selected_price if is_selected else None,
                 image=selected_image if is_selected else None,
+                availability=selected_availability if is_selected else None,
                 selected=is_selected,
             )
         )
@@ -697,6 +795,7 @@ def parse_product(html: str, parsed: ParsedUrl) -> ProductResponse:
         current_asin=current_asin,
         selected_price=price,
         selected_image=images[0] if images else None,
+        selected_availability=availability,
     )
     if not selected_attributes:
         selected_attributes = _selected_attributes_from_dom(soup)

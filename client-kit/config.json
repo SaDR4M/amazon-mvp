@@ -1,0 +1,15 @@
+{
+  "client_name": "[Client name]",
+  "company_name": "[Your company]",
+  "contact_name": "[Your name]",
+  "contact_email": "[you@company.com]",
+  "website": "[your-website.com]",
+  "date": "November 2026",
+  "price_pilot": "[price]",
+  "price_growth": "[price]/month",
+  "price_scale": "Custom",
+  "price_search": "[price]",
+  "pilot_limit": "1,000 lookups/day",
+  "growth_limit": "5,000 lookups/day",
+  "scale_limit": "10,000+ lookups/day"
+}

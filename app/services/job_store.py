@@ -20,6 +20,7 @@ class JobSpec:
     marketplace: str
     asin: str
     refresh: bool
+    enrich_variants: bool = False
     owner_user_id: str | None = None
     owner_client_id: str | None = None
     quota_reserved: bool = False
@@ -43,6 +44,7 @@ class JobStore:
                         marketplace=spec.marketplace,
                         asin=spec.asin,
                         refresh=spec.refresh,
+                        enrich_variants=spec.enrich_variants,
                         status="queued",
                         attempts=0,
                         max_attempts=max(1, spec.max_attempts),
@@ -82,6 +84,7 @@ class JobStore:
         status: str | None = None,
         owner_user_id: str | None = None,
         owner_client_id: str | None = None,
+        marketplace: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -94,6 +97,8 @@ class JobStore:
             filters.append(JobRecord.owner_user_id == owner_user_id)
         if owner_client_id:
             filters.append(JobRecord.owner_client_id == owner_client_id)
+        if marketplace:
+            filters.append(JobRecord.marketplace == marketplace)
         async with self.db.session() as session:
             query = select(JobRecord).order_by(JobRecord.created_at.desc())
             count_query = select(func.count()).select_from(JobRecord)
@@ -368,6 +373,7 @@ class JobStore:
             "marketplace": record.marketplace,
             "asin": record.asin,
             "refresh": bool(record.refresh),
+            "enrich_variants": bool(record.enrich_variants),
             "attempts": int(record.attempts),
             "max_attempts": int(record.max_attempts),
             "owner_user_id": record.owner_user_id,

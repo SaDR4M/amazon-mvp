@@ -33,6 +33,7 @@ from app.fetchers.policy import (
     cooldown_seconds,
     is_block,
 )
+from app.marketplaces import Marketplace, build_marketplaces
 from app.services.usage import UsageStore
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ class ExitState:
     cookie_dir: Path
     state_store: UsageStore | None = None
     on_event: Callable[[str, str, int | None], Awaitable[None]] | None = None
+    marketplaces: dict[str, Marketplace] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     next_allowed_at: float = 0.0
     last_request_at: float = 0.0
@@ -249,7 +251,11 @@ class ExitState:
             self.retired,
         )
 
-    async def _curl(self, url: str, port: EgressConfig, referer: bool = True) -> tuple[int, str]:
+    def _marketplace(self, code: str) -> Marketplace:
+        return self.marketplaces.get(code) or self.marketplaces.get("ae") or next(iter(self.marketplaces.values()))
+
+    async def _curl(self, url: str, port: EgressConfig, referer: bool = True, marketplace: str = "ae") -> tuple[int, str]:
+        market = self._marketplace(marketplace)
         fd, tmp_name = tempfile.mkstemp(prefix="amazon-ae-", suffix=".html", dir=str(self.tmp_dir))
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -267,7 +273,7 @@ class ExitState:
             "-A",
             self.settings.user_agent,
             "-H",
-            f"Accept-Language: {self.settings.accept_language}",
+            f"Accept-Language: {market.accept_language}",
             "-H",
             "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "--cookie-jar",
@@ -278,7 +284,7 @@ class ExitState:
             "%{http_code}",
         ]
         if referer:
-            args.extend(["-H", f"Referer: {self.settings.referer}"])
+            args.extend(["-H", f"Referer: {market.homepage}"])
         if self.cookie_path.exists():
             args.extend(["--cookie", str(self.cookie_path)])
         if port.proxy:
@@ -314,17 +320,21 @@ class ExitState:
             raise UpstreamError(f"curl returned no HTTP status through {port.name}")
         return status, body
 
-    async def _warmup(self, port: EgressConfig) -> None:
+    async def _warmup(self, port: EgressConfig, marketplace: str = "ae") -> None:
         started = time.perf_counter()
         try:
-            status, _ = await self._curl(self.settings.amazon_homepage, port, referer=False)
+            status, _ = await self._curl(
+                self._marketplace(marketplace).homepage, port, referer=False, marketplace=marketplace
+            )
             logger.info("exit=%s warmup status=%s", self.key, status)
         except (UpstreamError, UpstreamTimeoutError) as exc:
             logger.info("exit=%s warmup failed: %s", self.key, exc)
         finally:
             self._after_attempt(started)
 
-    async def fetch(self, url: str, port: EgressConfig | None = None) -> FetchResult:
+    async def fetch(
+        self, url: str, port: EgressConfig | None = None, *, marketplace: str = "ae"
+    ) -> FetchResult:
         self._reset_day()
         port = self.pick_port(port)
         if port is None or not port.enabled:
@@ -352,12 +362,12 @@ class ExitState:
 
             await self._wait_turn()
             if self.settings.warmup_enabled and not self.cookie_path.exists():
-                await self._warmup(port)
+                await self._warmup(port, marketplace)
                 await self._wait_turn()
 
             started = time.perf_counter()
             try:
-                status, body = await self._curl(url, port)
+                status, body = await self._curl(url, port, marketplace=marketplace)
             except UpstreamTimeoutError:
                 self._after_attempt(started)
                 await self._record_error("timeout", port, "timeout")
@@ -444,6 +454,7 @@ class CurlFetcher:
         usage: UsageStore | None = None,
     ) -> None:
         self.settings = settings
+        self.marketplaces = build_marketplaces(settings)
         self.tmp_dir = Path(settings.tmp_dir)
         self.cookie_dir = Path(settings.cookie_dir)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -499,6 +510,7 @@ class CurlFetcher:
                 cookie_dir=self.cookie_dir,
                 state_store=self.usage,
                 on_event=self._record_usage,
+                marketplaces=self.marketplaces,
             )
             if key in previous:
                 exit_state.copy_state(previous[key])
@@ -694,7 +706,7 @@ class CurlFetcher:
             exit_state.last_error = saved["last_error"]
             exit_state.next_allowed_at = saved.get("next_allowed_at", 0.0)
 
-    async def fetch(self, url: str) -> FetchResult:
+    async def fetch(self, url: str, *, marketplace: str = "ae") -> FetchResult:
         async with self._lock:
             exits = list(self.exits.values())
         await self._sync_exit_state(exits)
@@ -708,7 +720,10 @@ class CurlFetcher:
             )
 
         now = time.time()
-        prefer = (self.settings.prefer_geo or "").upper()
+        prefer = (
+            self.marketplaces.get(marketplace) or self.marketplaces.get("ae")
+        )
+        prefer = (prefer.prefer_geo or "").upper() if prefer else ""
         candidates.sort(
             key=lambda exit_state: (
                 0 if exit_state.geo.upper() == prefer and exit_state.next_allowed_at <= now else 1,
@@ -733,7 +748,7 @@ class CurlFetcher:
                     continue
                 exit_state.next_allowed_at = 0.0
             try:
-                return await exit_state.fetch(url)
+                return await exit_state.fetch(url, marketplace=marketplace)
             except ProductNotFoundError:
                 raise
             except (BlockedError, EgressBudgetExceededError, UpstreamError, UpstreamTimeoutError) as exc:

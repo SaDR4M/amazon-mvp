@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Amazon.ae Product Data API — Client Proposal</title>
+<style>
+  @page { size: A4; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Lato", "DejaVu Sans", sans-serif;
+    color: #0f172a;
+    font-size: 10.2pt;
+    line-height: 1.45;
+    -weasy-hyphens: none;
+  }
+  .page {
+    width: 210mm;
+    height: 297mm;
+    padding: 16mm 17mm 14mm;
+    page-break-after: always;
+    position: relative;
+    overflow: hidden;
+    background: #ffffff;
+  }
+  .page:last-child { page-break-after: auto; }
+  .dark { background: #0b1220; color: #f8fafc; }
+  .eyebrow {
+    font-size: 7.4pt;
+    font-weight: 700;
+    letter-spacing: 1.6pt;
+    text-transform: uppercase;
+    color: #0891b2;
+  }
+  .dark .eyebrow { color: #22d3ee; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 33pt; line-height: 1.05; letter-spacing: -0.8pt; font-weight: 800; }
+  h2 { font-size: 22pt; line-height: 1.12; letter-spacing: -0.4pt; font-weight: 800; }
+  h3 { font-size: 11.5pt; line-height: 1.25; font-weight: 700; }
+  .muted { color: #64748b; }
+  .dark .muted { color: #94a3b8; }
+  .small { font-size: 8.6pt; line-height: 1.45; }
+  .tiny { font-size: 7.4pt; line-height: 1.4; }
+  .brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 8pt;
+    letter-spacing: 1.2pt;
+    text-transform: uppercase;
+    font-weight: 700;
+  }
+  .brand-mark {
+    display: inline-block;
+    width: 8mm;
+    height: 8mm;
+    border-radius: 2.2mm;
+    background: linear-gradient(135deg, #22d3ee, #0891b2);
+    margin-right: 2.4mm;
+    vertical-align: middle;
+  }
+  .rule { height: 1px; background: #e2e8f0; margin: 5mm 0; }
+  .dark .rule { background: #1e293b; }
+  .stats { width: 100%; border-collapse: separate; border-spacing: 3mm 0; margin-left: -3mm; margin-right: -3mm; }
+  .stats td {
+    width: 25%;
+    background: #111c2e;
+    border: 1px solid #1e293b;
+    border-radius: 3mm;
+    padding: 4mm;
+    vertical-align: top;
+  }
+  .stat-value { font-size: 17pt; font-weight: 800; line-height: 1; color: #f8fafc; }
+  .stat-label { font-size: 7.2pt; color: #94a3b8; margin-top: 1.8mm; line-height: 1.3; }
+  .accent { color: #22d3ee; }
+  .cards { width: 100%; border-collapse: separate; border-spacing: 3mm 0; margin-left: -3mm; margin-right: -3mm; }
+  .cards td {
+    width: 33.33%;
+    vertical-align: top;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 3mm;
+    padding: 4mm;
+  }
+  .num {
+    display: inline-block;
+    width: 6.4mm;
+    height: 6.4mm;
+    border-radius: 50%;
+    background: #0e7490;
+    color: #ffffff;
+    text-align: center;
+    font-size: 8pt;
+    font-weight: 800;
+    line-height: 6.4mm;
+    margin-bottom: 2mm;
+  }
+  .two-col { width: 100%; border-collapse: collapse; }
+  .two-col td { width: 50%; vertical-align: top; padding: 0; }
+  .two-col td:first-child { padding-right: 7mm; }
+  .feature { margin: 0 0 2.6mm; padding-left: 5mm; position: relative; }
+  .feature:before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 1.6mm;
+    width: 2.2mm;
+    height: 2.2mm;
+    border-radius: 50%;
+    background: #0891b2;
+  }
+  .tag {
+    display: inline-block;
+    padding: 1.4mm 2.6mm;
+    margin: 0 1.6mm 1.6mm 0;
+    border-radius: 999px;
+    background: #ecfeff;
+    border: 1px solid #a5f3fc;
+    color: #155e75;
+    font-size: 7.6pt;
+    font-weight: 700;
+  }
+  .callout {
+    background: #0b1220;
+    color: #e2e8f0;
+    border-radius: 3mm;
+    padding: 5mm 6mm;
+    font-size: 10.5pt;
+    line-height: 1.45;
+  }
+  .callout strong { color: #22d3ee; }
+  .diagram { width: 100%; margin-top: 2mm; border: 1px solid #e2e8f0; border-radius: 3mm; overflow: hidden; }
+  .diagram img { width: 100%; display: block; }
+  .steps { width: 100%; border-collapse: separate; border-spacing: 2.4mm 0; margin-left: -2.4mm; margin-right: -2.4mm; }
+  .steps td {
+    width: 25%;
+    vertical-align: top;
+    padding: 3mm;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 2.6mm;
+  }
+  .step-num { font-size: 8pt; font-weight: 800; color: #0891b2; letter-spacing: 0.8pt; }
+  .price-table { width: 100%; border-collapse: separate; border-spacing: 3mm 0; margin-left: -3mm; margin-right: -3mm; }
+  .price-table td {
+    width: 33.33%;
+    vertical-align: top;
+    border: 1px solid #e2e8f0;
+    border-radius: 3mm;
+    padding: 4.5mm;
+    background: #ffffff;
+  }
+  .price-table td.featured { border: 1.6px solid #0891b2; background: #f0fdff; }
+  .plan-name { font-size: 8pt; font-weight: 800; letter-spacing: 1pt; text-transform: uppercase; color: #0891b2; }
+  .plan-price { font-size: 17pt; font-weight: 800; margin-top: 1.6mm; line-height: 1.1; }
+  .plan-sub { font-size: 8pt; color: #64748b; margin-top: 1mm; }
+  .plan-list { margin: 3mm 0 0; padding-left: 4mm; font-size: 8.3pt; line-height: 1.55; color: #334155; }
+  .plan-list li { margin-bottom: 0.8mm; }
+  .timeline { width: 100%; border-collapse: collapse; }
+  .timeline td { vertical-align: top; padding: 0; width: 25%; }
+  .timeline .bar { height: 1.2mm; background: #e2e8f0; border-radius: 1mm; margin-bottom: 2.4mm; position: relative; }
+  .timeline .bar span { display: block; height: 1.2mm; background: #0891b2; border-radius: 1mm; }
+  .timeline h3 { font-size: 9pt; }
+  .footer {
+    position: absolute;
+    left: 17mm;
+    right: 17mm;
+    bottom: 9mm;
+    display: flex;
+    justify-content: space-between;
+    font-size: 7pt;
+    color: #94a3b8;
+    border-top: 1px solid #e2e8f0;
+    padding-top: 2.4mm;
+  }
+  .dark .footer { border-top-color: #1e293b; color: #64748b; }
+  .cover-glow {
+    position: absolute;
+    right: -40mm;
+    top: -45mm;
+    width: 150mm;
+    height: 150mm;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(34,211,238,0.22) 0%, rgba(34,211,238,0) 68%);
+  }
+  .kicker-box {
+    display: inline-block;
+    padding: 1.6mm 3mm;
+    border: 1px solid #1e293b;
+    border-radius: 999px;
+    font-size: 7.4pt;
+    letter-spacing: 1.2pt;
+    text-transform: uppercase;
+    color: #a5f3fc;
+    font-weight: 700;
+  }
+  .note-box {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 2.6mm;
+    padding: 3.4mm 4mm;
+    font-size: 8pt;
+    line-height: 1.45;
+    color: #78350f;
+  }
+  .contact-box {
+    background: #0b1220;
+    border-radius: 3mm;
+    color: #f8fafc;
+    padding: 5mm 6mm;
+  }
+  .contact-box .name { font-size: 11pt; font-weight: 800; }
+  .contact-box .line { font-size: 8.6pt; color: #cbd5e1; margin-top: 1mm; }
+  .avoid-break { page-break-inside: avoid; }
+</style>
+</head>
+<body>
+
+<!-- ============ PAGE 1 — COVER ============ -->
+<section class="page dark">
+  <div class="cover-glow"></div>
+  <div class="brand">
+    <div><span class="brand-mark"></span>Amazon.ae Product Data API</div>
+    <div style="color:#64748b">Client proposal · November 2026</div>
+  </div>
+
+  <div style="margin-top: 34mm; max-width: 160mm">
+    <div class="kicker-box">Managed product intelligence for the UAE marketplace</div>
+    <h1 style="margin-top: 7mm">Live Amazon.ae product data,<br><span class="accent">without the scraping stack.</span></h1>
+    <p class="muted" style="font-size: 13pt; line-height: 1.5; margin-top: 7mm; max-width: 145mm">
+      One API for prices, discounts, variants, stock, shipping and Prime status —
+      backed by a managed proxy pool, caching, retries and an admin console.
+    </p>
+  </div>
+
+  <table class="stats" style="margin-top: 24mm">
+    <tr>
+      <td><div class="stat-value">~3.5s</div><div class="stat-label">warm live fetch<br>through an exit IP</div></td>
+      <td><div class="stat-value">10–30ms</div><div class="stat-label">cached response<br>on repeat ASINs</div></td>
+      <td><div class="stat-value">4–5k</div><div class="stat-label">safe product lookups<br>per day at launch</div></td>
+      <td><div class="stat-value">50+</div><div class="stat-label">real exit IPs with<br>pacing and cooldowns</div></td>
+    </tr>
+  </table>
+
+  <table style="width:100%; border-collapse:collapse; margin-top:22mm; border-top:1px solid #1e293b">
+    <tr>
+      <td style="width:33.33%; padding-top:4mm"><div class="tiny muted" style="letter-spacing:1.2pt; font-weight:700">01</div><div style="font-size:10pt; font-weight:700; margin-top:1.2mm">The business case</div></td>
+      <td style="width:33.33%; padding-top:4mm"><div class="tiny muted" style="letter-spacing:1.2pt; font-weight:700">02</div><div style="font-size:10pt; font-weight:700; margin-top:1.2mm">Technical architecture</div></td>
+      <td style="width:33.33%; padding-top:4mm"><div class="tiny muted" style="letter-spacing:1.2pt; font-weight:700">03</div><div style="font-size:10pt; font-weight:700; margin-top:1.2mm">Pilot &amp; commercials</div></td>
+    </tr>
+  </table>
+
+  <div style="position:absolute; left:17mm; right:17mm; bottom:24mm">
+    <div class="rule"></div>
+    <table style="width:100%; border-collapse:collapse">
+      <tr>
+        <td style="vertical-align:bottom">
+          <div class="tiny muted" style="text-transform:uppercase; letter-spacing:1.2pt; font-weight:700">Prepared for</div>
+          <div style="font-size:14pt; font-weight:800; margin-top:1.4mm">[Client name]</div>
+        </td>
+        <td style="vertical-align:bottom; text-align:right">
+          <div class="tiny muted" style="text-transform:uppercase; letter-spacing:1.2pt; font-weight:700">Prepared by</div>
+          <div style="font-size:11pt; font-weight:700; margin-top:1.4mm">[Your company]</div>
+          <div class="tiny muted" style="margin-top:1mm">[you@company.com] · [your-website.com]</div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="footer">
+    <span>Confidential — prepared for [Client name]</span>
+    <span>Amazon.ae Product Data API</span>
+  </div>
+</section>
+
+<!-- ============ PAGE 2 — BUSINESS ============ -->
+<section class="page">
+  <div class="eyebrow">The business case</div>
+  <h2 style="margin-top: 3mm">Less scraping.<br>More product decisions.</h2>
+  <p class="muted" style="margin-top: 3.5mm; max-width: 158mm; font-size: 10.5pt">
+    Amazon.ae prices, availability and delivery terms move constantly. Building and maintaining
+    your own fetchers means proxies, cookies, CAPTCHAs, retries and a dashboard — before you have
+    shipped a single customer feature.
+  </p>
+
+  <table class="cards" style="margin-top: 8mm">
+    <tr>
+      <td>
+        <div class="num">1</div>
+        <h3>Data goes stale</h3>
+        <p class="small muted" style="margin-top: 1.6mm">Manual checks and nightly jobs miss price changes, variant switches and Prime eligibility.</p>
+      </td>
+      <td>
+        <div class="num">2</div>
+        <h3>Scraping breaks</h3>
+        <p class="small muted" style="margin-top: 1.6mm">Amazon blocks exit IPs with CAPTCHAs, WAF challenges and short rate-limit windows. Retrying harder makes it worse.</p>
+      </td>
+      <td>
+        <div class="num">3</div>
+        <h3>Engineering drag</h3>
+        <p class="small muted" style="margin-top: 1.6mm">Proxy rotation, cookie jars, parsing and monitoring become a second product your team has to own.</p>
+      </td>
+    </tr>
+  </table>
+
+  <div class="rule"></div>
+
+  <table class="two-col">
+    <tr>
+      <td>
+        <div class="eyebrow">What you get</div>
+        <div style="margin-top: 3.5mm">
+          <div class="feature"><h3>Product resolution</h3><p class="small muted">Send an ASIN or URL; receive price, discount, title, images and selected-variant data.</p></div>
+          <div class="feature"><h3>Variants and delivery</h3><p class="small muted">Variant labels, ASINs and swatches from the same page, plus shipping cost, delivery estimate and Prime status.</p></div>
+          <div class="feature"><h3>Cache and fair-use limits</h3><p class="small muted">A 10-minute cache per ASIN makes repeat requests fast and keeps proxy budget for fresh data.</p></div>
+          <div class="feature"><h3>Admin visibility</h3><p class="small muted">Proxy health, exit IPs, usage, jobs, clients, tokens and a block lab in one console.</p></div>
+        </div>
+      </td>
+      <td>
+        <div class="eyebrow">Built for</div>
+        <div style="margin-top: 3.5mm">
+          <span class="tag">E-commerce sellers</span>
+          <span class="tag">Price comparison</span>
+          <span class="tag">Affiliate publishers</span>
+          <span class="tag">Market research</span>
+          <span class="tag">Agencies</span>
+          <span class="tag">Internal tooling</span>
+        </div>
+
+        <div class="callout" style="margin-top: 7mm">
+          <strong>One endpoint replaces</strong> the proxy pool, cookie handling, retry logic,
+          parser maintenance and usage dashboard you would otherwise build in-house.
+        </div>
+
+        <div style="margin-top: 7mm">
+          <div class="eyebrow">Commercial shape</div>
+          <p class="small muted" style="margin-top: 2.5mm">
+            Start with a two-week pilot on a capped daily volume. Move to production once your
+            integration is validated. Pricing is based on daily lookups, concurrency and support —
+            not on the number of product pages you browse.
+          </p>
+        </div>
+      </td>
+    </tr>
+  </table>
+
+  <div style="margin-top: 7mm; border-top: 1px solid #e2e8f0; padding-top: 4mm">
+    <div class="eyebrow">What changes for your team</div>
+    <table class="cards" style="margin-top: 3mm">
+      <tr>
+        <td style="background:#ffffff">
+          <h3>Faster decisions</h3>
+          <p class="small muted" style="margin-top:1.4mm">Move from nightly or manual price checks to a 10-minute cache with fresh data on demand.</p>
+        </td>
+        <td style="background:#ffffff">
+          <h3>Less to maintain</h3>
+          <p class="small muted" style="margin-top:1.4mm">No proxy rotation, cookie jars or parser patches to own; the admin console shows what is healthy.</p>
+        </td>
+        <td style="background:#ffffff">
+          <h3>Predictable cost</h3>
+          <p class="small muted" style="margin-top:1.4mm">Daily lookup limits and cache hits keep proxy spend and infrastructure predictable as you grow.</p>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="footer">
+    <span>[Client name] · Business overview</span>
+    <span>Page 2 of 4</span>
+  </div>
+</section>
+
+<!-- ============ PAGE 3 — TECHNICAL ============ -->
+<section class="page">
+  <div class="eyebrow">Technical overview</div>
+  <h2 style="margin-top: 3mm">Architecture that stays up<br>when Amazon pushes back.</h2>
+  <p class="muted" style="margin-top: 3mm; max-width: 160mm; font-size: 10pt">
+    Requests are authenticated and quota-checked, then executed asynchronously through a
+    pool of real exit IPs. Blocks are isolated to one IP; the next request rotates.
+  </p>
+
+  <div class="diagram">
+    <img src="architecture.svg" alt="Architecture diagram">
+  </div>
+
+  <table class="steps" style="margin-top: 5mm">
+    <tr>
+      <td><div class="step-num">01 · REQUEST</div><h3 style="margin-top:1.4mm">Client sends ASIN or URL</h3><p class="tiny muted" style="margin-top:1mm">JSON over HTTPS; API key or JWT.</p></td>
+      <td><div class="step-num">02 · QUEUE</div><h3 style="margin-top:1.4mm">Job is persisted</h3><p class="tiny muted" style="margin-top:1mm">202 + job id; retries survive restarts.</p></td>
+      <td><div class="step-num">03 · FETCH</div><h3 style="margin-top:1.4mm">Worker picks an exit IP</h3><p class="tiny muted" style="margin-top:1mm">120 s pacing, cookies, curl transport.</p></td>
+      <td><div class="step-num">04 · RESULT</div><h3 style="margin-top:1.4mm">Parse, cache, return</h3><p class="tiny muted" style="margin-top:1mm">10-minute cache; poll by job id.</p></td>
+    </tr>
+  </table>
+
+  <table class="two-col" style="margin-top: 5mm">
+    <tr>
+      <td>
+        <h3>Reliability by design</h3>
+        <p class="small muted" style="margin-top: 1.6mm">
+          Exit IPs are grouped by their real public IP, so ports that share an IP share one
+          budget and one cookie jar. A block triggers a cooldown ladder — <strong>15 min → 1 h → 6 h → 24 h</strong>
+          — and the IP is retired after four consecutive blocks.
+        </p>
+      </td>
+      <td>
+        <h3>Integration options</h3>
+        <p class="small muted" style="margin-top: 1.6mm">
+          REST/JSON for web apps and backends; an optional WordPress widget or shortcode for
+          content sites; bulk import of up to 50 URLs per request. The admin console is separate and does not
+          expose proxy credentials.
+        </p>
+      </td>
+    </tr>
+  </table>
+
+  <table class="cards" style="margin-top: 4mm">
+    <tr>
+      <td style="background:#ffffff">
+        <h3>Authentication</h3>
+        <p class="small muted" style="margin-top:1.4mm">JWT access and refresh tokens, per-client API keys and revocation.</p>
+      </td>
+      <td style="background:#ffffff">
+        <h3>Isolation</h3>
+        <p class="small muted" style="margin-top:1.4mm">Per-client quotas and usage history; proxy credentials never leave the server.</p>
+      </td>
+      <td style="background:#ffffff">
+        <h3>Operations</h3>
+        <p class="small muted" style="margin-top:1.4mm">Job history, retries, block lab and exit-IP health in one console.</p>
+      </td>
+    </tr>
+  </table>
+
+  <div class="note-box" style="margin-top: 4mm">
+    <strong>Data note:</strong> Amazon.ae is the source of truth. Layout changes can affect parsing;
+    the service monitors failures and returns an explicit error instead of a silent empty result.
+    The client is responsible for complying with Amazon’s terms and applicable law.
+  </div>
+
+  <div class="footer">
+    <span>[Client name] · Technical overview</span>
+    <span>Page 3 of 4</span>
+  </div>
+</section>
+
+<!-- ============ PAGE 4 — COMMERCIAL ============ -->
+<section class="page">
+  <div class="eyebrow">Commercial proposal</div>
+  <h2 style="margin-top: 3mm">Start with a pilot.<br>Scale when the data proves value.</h2>
+  <p class="muted" style="margin-top: 3mm; max-width: 158mm; font-size: 10pt">
+    All plans include the managed proxy pool, cache, retries, admin console and API access.
+    Volumes below are daily product lookups; cache hits do not consume quota.
+  </p>
+
+  <table class="price-table" style="margin-top: 7mm">
+    <tr>
+      <td>
+        <div class="plan-name">Pilot</div>
+        <div class="plan-price">[price]</div>
+        <div class="plan-sub">14 days · 1,000 lookups/day</div>
+        <ul class="plan-list">
+          <li>1 API key</li>
+          <li>Full product endpoint</li>
+          <li>Admin read-only access</li>
+          <li>Email support</li>
+        </ul>
+      </td>
+      <td class="featured">
+        <div class="plan-name">Growth</div>
+        <div class="plan-price">[price]/month</div>
+        <div class="plan-sub">5,000 lookups/day · 20–25/min</div>
+        <ul class="plan-list">
+          <li>Up to 3 API keys</li>
+          <li>Usage dashboard and alerts</li>
+          <li>Priority email support</li>
+          <li>WordPress setup (optional)</li>
+        </ul>
+      </td>
+      <td>
+        <div class="plan-name">Scale</div>
+        <div class="plan-price">Custom</div>
+        <div class="plan-sub">10,000+ lookups/day</div>
+        <ul class="plan-list">
+          <li>Dedicated exit capacity</li>
+          <li>Custom quota and concurrency</li>
+          <li>Onboarding and runbooks</li>
+          <li>Priority support</li>
+        </ul>
+      </td>
+    </tr>
+  </table>
+
+  <div style="margin-top: 6mm; background:#f0fdff; border:1px solid #a5f3fc; border-radius:3mm; padding:4mm 5mm">
+    <table style="width:100%; border-collapse:collapse">
+      <tr>
+        <td style="vertical-align:middle">
+          <div class="eyebrow" style="color:#0e7490">Optional add-on</div>
+          <h3 style="margin-top:1.2mm">Category and brand discovery</h3>
+          <p class="small muted" style="margin-top:1mm">
+            Search a category, filter by brand, price or discount, and return matching ASINs.
+            Built for seasonal campaigns such as Black Friday.
+          </p>
+        </td>
+        <td style="vertical-align:middle; text-align:right; width:42mm">
+          <div style="font-size:14pt; font-weight:800">[price]</div>
+          <div class="tiny muted">one-time build + usage</div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div style="margin-top: 7mm">
+    <div class="eyebrow">Implementation plan</div>
+    <table class="timeline" style="margin-top: 3.5mm">
+      <tr>
+        <td style="padding-right:3mm"><div class="bar"><span style="width:32%"></span></div><h3>Week 1</h3><p class="tiny muted">Kickoff, use case, pilot keys, volume target.</p></td>
+        <td style="padding-right:3mm"><div class="bar"><span style="width:58%"></span></div><h3>Week 2</h3><p class="tiny muted">Integration, widget or backend connection.</p></td>
+        <td style="padding-right:3mm"><div class="bar"><span style="width:82%"></span></div><h3>Week 3</h3><p class="tiny muted">Pilot traffic, monitoring, tuning.</p></td>
+        <td><div class="bar"><span style="width:100%"></span></div><h3>Week 4</h3><p class="tiny muted">Go/no-go and production rollout.</p></td>
+      </tr>
+    </table>
+  </div>
+
+  <table style="width:100%; border-collapse:collapse; margin-top: 7mm">
+    <tr>
+      <td style="vertical-align:top; padding-right:6mm">
+        <div class="eyebrow">Next step</div>
+        <h3 style="margin-top:2mm">A 30-minute working demo</h3>
+        <p class="small muted" style="margin-top:1.4mm">
+          We resolve a live product, show the cache and admin console, and map your volume to a
+          plan. No commitment required.
+        </p>
+        <p class="small" style="margin-top:3mm"><strong>Bring:</strong> expected daily lookups, target categories, and whether you need search/discovery.</p>
+      </td>
+      <td style="width:66mm">
+        <div class="contact-box">
+          <div class="name">[Your name]</div>
+          <div class="line">[Your company]</div>
+          <div class="line" style="margin-top:2mm">[you@company.com]</div>
+          <div class="line">[your-website.com]</div>
+          <div class="line" style="margin-top:2.5mm; color:#67e8f9; font-weight:700">Let’s book the demo →</div>
+        </div>
+      </td>
+    </tr>
+  </table>
+
+  <div class="note-box" style="margin-top: 5mm">
+    <strong>Fine print:</strong> volumes are fair-use and subject to proxy availability; cache hits are free.
+    The service returns best-effort marketplace data and does not guarantee uninterrupted access to Amazon.
+    Pricing excludes VAT and custom development. Pilot converts to a paid plan or stops at the end of the period.
+  </div>
+
+  <div class="footer">
+    <span>[Your company] · Confidential proposal</span>
+    <span>Page 4 of 4</span>
+  </div>
+</section>
+
+</body>
+</html>

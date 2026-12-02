@@ -355,12 +355,13 @@
     <div class="eyebrow">MVP · self-hosted · API-only</div>
     <h1>Amazon.ae Product Resolver</h1>
     <p class="lead">
-      One product page per request. The selected variant's price, title, rating and images,
+      One product page per normal request. The selected variant's price, title, rating and images,
       plus every variant option Amazon exposes on that page — labels, ASINs and swatch images.
-      No third-party scraping API and no full variant crawl.
+      Optional `enrich_variants=true` adds one fetch per non-selected variant (max 10).
+      No third-party scraping API.
     </p>
     <div class="stats">
-      <div class="stat"><b>1 page</b><span>per API request</span></div>
+      <div class="stat"><b>1 page</b><span>per normal request</span></div>
       <div class="stat"><b>5–7 s</b><span>warm fetch target</span></div>
       <div class="stat"><b>120 s</b><span>gap per exit IP</span></div>
       <div class="stat"><b>600 s</b><span>product cache TTL</span></div>
@@ -380,7 +381,7 @@
 
   <section id="architecture">
     <h2>System architecture</h2>
-    <p class="sub">Everything runs on one Ubuntu host: FastAPI, the job queue, SQLite cache, curl fetcher, and local proxy ports.</p>
+    <p class="sub">Everything runs on one Ubuntu host: FastAPI, Celery workers, PostgreSQL, Redis, the curl fetcher, and local proxy ports.</p>
 
     <div class="client-row">
       <div class="node teal">
@@ -407,11 +408,12 @@
         </div>
         <div class="node">
           <div class="kicker">Async job manager</div>
-          <strong>Job + singleflight</strong>
-          <small>One in-flight fetch per <span class="mono">marketplace:ASIN</span>; duplicate requests await the same task.</small>
+          <strong>Persistent jobs + singleflight</strong>
+          <small>Jobs live in PostgreSQL and run through Celery; duplicate in-process requests await the same task.</small>
           <div class="chips">
-            <span class="pill">in-memory</span>
-            <span class="pill">1 h retention</span>
+            <span class="pill">PostgreSQL</span>
+            <span class="pill">Celery + Redis</span>
+            <span class="pill">retry / dead-letter</span>
           </div>
         </div>
         <div class="node">
@@ -426,12 +428,12 @@
         </div>
         <div class="node green">
           <div class="kicker">Storage</div>
-          <strong>SQLite</strong>
-          <small>Product cache keyed by <span class="mono">(asin, marketplace)</span>, plus persisted daily <span class="mono">egress_usage</span> counters.</small>
+          <strong>PostgreSQL + Redis</strong>
+          <small>Products, jobs, exit state and daily usage in PostgreSQL; a 10-minute product cache and job broker in Redis.</small>
           <div class="chips">
             <span class="pill green">TTL 600 s</span>
             <span class="pill">usage history</span>
-            <span class="pill">WAL mode</span>
+            <span class="pill">durable jobs</span>
           </div>
         </div>
       </div>
@@ -579,12 +581,12 @@
 
   <section id="capacity">
     <h2>Capacity math</h2>
-    <p class="sub">The MVP is sized for 10–100 products/day, with 5–10 variants per product.</p>
+    <p class="sub">The service is sized for ~4,000–5,000 safe product lookups/day, with 5–10 variants per product.</p>
     <div class="capacity">
-      <div class="big"><b>10 × 300</b><span>= 3,000 page loads/day across ten egresses</span></div>
-      <div class="big"><b>100/day</b><span>peak products = ~3% of the daily budget</span></div>
-      <div class="big"><b>120 s</b><span>gives 1 request/2 min per exit IP; 50 IPs ≈ 25/min</span></div>
-      <div class="big"><b>1,000</b><span>cached products; SQLite is more than enough</span></div>
+      <div class="big"><b>50+ IPs</b><span>real exit IPs, each paced at one request/120 s</span></div>
+      <div class="big"><b>~7,500/day</b><span>hard cap at 50 IPs × 150 requests/IP</span></div>
+      <div class="big"><b>4–5k/day</b><span>safe sustained volume; cache hits are free</span></div>
+      <div class="big"><b>25/min</b><span>safe pool-wide rate; 30/min creates backlog</span></div>
     </div>
     <div class="note" style="margin-top:16px">
       <strong>Latency is not throughput.</strong> A single request still takes 5–7 s warm. The 120 s gap only delays the <em>next</em> request on the same exit IP; different IPs fetch in parallel.
@@ -605,7 +607,7 @@
           <tr><td>Invalid or non-Amazon.ae URL</td><td>Rejected before any fetch</td><td><code>422 INVALID_URL</code> / <code>UNSUPPORTED_MARKETPLACE</code></td></tr>
           <tr><td>All egresses cooling</td><td>No request is sent; cooldown timer returned</td><td><code>503 ALL_EGRESSES_BLOCKED</code></td></tr>
           <tr><td>Daily budget reached</td><td>Egress skipped until UTC midnight</td><td><code>503 EGRESS_BUDGET_EXCEEDED</code></td></tr>
-          <tr><td>Full variant prices requested</td><td>Not implemented in MVP</td><td><code>501 NOT_IMPLEMENTED</code></td></tr>
+          <tr><td>Full variant prices requested</td><td>Opt-in child fetches via <code>enrich_variants=true</code>; blocked/unavailable variants stay null</td><td><code>200</code> with <code>enrichment: "variants"</code> or <code>"partial"</code></td></tr>
         </tbody>
       </table>
     </div>
@@ -636,8 +638,8 @@
     <h2>Design decisions</h2>
     <div class="grid-2">
       <div class="card">
-        <h3>Why one page per request?</h3>
-        <p>Fetching every variant would turn a 5–7 s request into 50–120 s and multiply the block surface. The parent page already contains the variant ASINs, labels and swatches. Unselected variants are fetched only when the user selects them.</p>
+        <h3>Why one page by default?</h3>
+        <p>The parent page already contains the variant ASINs, labels and swatches. Fetching every variant turns a 5–7 s request into 50–120 s and multiplies the block surface, so it is opt-in via <span class="mono">enrich_variants=true</span> (max 10, 3 concurrent).</p>
       </div>
       <div class="card">
         <h3>Why system curl?</h3>
@@ -648,8 +650,8 @@
         <p>Amazon blocks are per IP. VLESS/AnyTLS/Snell configs are terminated by v2rayN, sing-box or mihomo into local SOCKS ports. The service only needs those ports; it does not manage VPN protocols or secrets.</p>
       </div>
       <div class="card">
-        <h3>Why SQLite + in-memory jobs?</h3>
-        <p>At 10–100 products/day and 1,000 cached products, Postgres/Redis would add operations without value. The cache is durable; jobs are short-lived and safe to lose on restart for this MVP.</p>
+        <h3>Why PostgreSQL + Redis?</h3>
+        <p>Jobs, usage counters, proxy state and product history need to survive restarts and be shared across API and worker processes. Redis provides the 10-minute cache, idempotency keys and the Celery broker.</p>
       </div>
     </div>
   </section>

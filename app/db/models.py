@@ -129,9 +129,11 @@ class ApiEvent(Base):
         Index("ix_api_events_user_status_ts", "user_id", "status", "ts"),
         Index("ix_api_events_client_status_ts", "client_id", "status", "ts"),
         Index("ix_api_events_asin", "asin"),
+        Index("ix_api_events_marketplace", "marketplace"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    marketplace: Mapped[str | None] = mapped_column(String(16))
     client_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("api_clients.id", ondelete="SET NULL")
     )
@@ -221,6 +223,9 @@ class JobRecord(Base):
     marketplace: Mapped[str] = mapped_column(String(32), nullable=False)
     asin: Mapped[str] = mapped_column(String(16), nullable=False)
     refresh: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    enrich_variants: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="queued", server_default="queued"
     )
@@ -385,3 +390,58 @@ class BlockProbeAttempt(Base):
     reason: Mapped[str | None] = mapped_column(Text)
 
     run: Mapped[BlockProbeRun] = relationship(back_populates="attempts")
+
+
+class LoadProbeRun(Base):
+    """A timed load test run (latency sample or sustained throughput)."""
+
+    __tablename__ = "load_probe_runs"
+    __table_args__ = (Index("ix_load_probe_runs_started", "started_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_s: Mapped[int | None] = mapped_column(Integer)
+    requests_per_minute: Mapped[int | None] = mapped_column(Integer)
+    in_flight: Mapped[int | None] = mapped_column(Integer)
+    total_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    successes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    blocks: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    errors: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    not_found: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    avg_latency_ms: Mapped[int | None] = mapped_column(Integer)
+    p50_latency_ms: Mapped[int | None] = mapped_column(Integer)
+    p95_latency_ms: Mapped[int | None] = mapped_column(Integer)
+    min_latency_ms: Mapped[int | None] = mapped_column(Integer)
+    max_latency_ms: Mapped[int | None] = mapped_column(Integer)
+    projected_daily: Mapped[int | None] = mapped_column(Integer)
+    pool_daily_cap: Mapped[int | None] = mapped_column(Integer)
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    attempts: Mapped[list[LoadProbeAttempt]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+
+class LoadProbeAttempt(Base):
+    __tablename__ = "load_probe_attempts"
+    __table_args__ = (
+        UniqueConstraint("run_id", "seq", name="load_probe_run_seq"),
+        Index("ix_load_probe_attempts_run", "run_id", "seq"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("load_probe_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    asin: Mapped[str | None] = mapped_column(String(16))
+    url: Mapped[str | None] = mapped_column(String(2048))
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    classification: Mapped[str | None] = mapped_column(String(32))
+    reason: Mapped[str | None] = mapped_column(Text)
+
+    run: Mapped[LoadProbeRun] = relationship(back_populates="attempts")

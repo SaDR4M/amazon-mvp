@@ -1,0 +1,26 @@
+[Unit]
+Description=amazon-ae Celery beat scheduler
+After=network.target redis-server.service amazon-ae-worker.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=amazon-ae
+Group=amazon-ae
+WorkingDirectory=/opt/amazon-ae
+EnvironmentFile=/opt/amazon-ae/.env
+ExecStart=/opt/amazon-ae/.venv/bin/celery -A app.celery_app.celery_app beat --schedule data/celerybeat-schedule --loglevel=INFO
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/amazon-ae/data
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=120M
+
+[Install]
+WantedBy=multi-user.target

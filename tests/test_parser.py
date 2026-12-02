@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import re
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,21 @@ def test_parses_selected_variant_and_price() -> None:
     assert product.selected.fulfilled_by == "Amazon"
     assert product.selected.images
     assert "m.media-amazon.com" in product.selected.images[0]
+
+
+def test_images_are_distinct_and_full_resolution() -> None:
+    parsed = parse_amazon_url(EXAMPLE)
+    product = parse_product(load_product_html(), parsed)
+
+    images = product.selected.images
+    assert len(images) == 7
+
+    # Each entry must be a distinct base image (no repeated base photo at
+    # multiple pixel sizes) and a full-resolution URL (no resize suffix).
+    base_ids = {re.search(r"/images/I/([A-Za-z0-9+_-]+)", url).group(1) for url in images}
+    assert len(base_ids) == len(images)
+    assert all("_AC_SL1500_" in url or url.endswith(".jpg") for url in images)
+    assert all("_AC_SX" not in url and "_AC_SY" not in url for url in images)
 
 
 def test_extracts_variant_options_without_extra_requests() -> None:

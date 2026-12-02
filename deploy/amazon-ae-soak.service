@@ -1,0 +1,26 @@
+[Unit]
+Description=amazon-ae durable soak test (24-48h)
+After=network.target postgresql.service redis-server.service amazon-ae-singbox.service
+Wants=postgresql.service redis-server.service amazon-ae-singbox.service
+
+[Service]
+Type=simple
+User=amazon-ae
+Group=amazon-ae
+WorkingDirectory=/opt/amazon-ae
+EnvironmentFile=/opt/amazon-ae/.env
+ExecStart=/opt/amazon-ae/.venv/bin/python scripts/soak.py --hours 48 --rpm 2
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/amazon-ae/data
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

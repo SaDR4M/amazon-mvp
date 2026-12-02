@@ -12,6 +12,7 @@ from app.auth_deps import credentials_token, http_bearer
 from app.egress_config import EgressConfig
 from app.jwt_service import TokenError, verify_access
 from app.errors import ConfigValidationError, NotImplementedFeatureError
+from app.marketplaces import MARKETPLACES
 from app.services.job_store import JobSpec
 from app.models import (
     ApiClientCreate,
@@ -20,6 +21,7 @@ from app.models import (
     EgressCreate,
     EgressTestResult,
     EgressUpdate,
+    LoadProbeStart,
     PasswordUpdate,
     UserCreate,
     UserUpdate,
@@ -213,6 +215,46 @@ async def block_probes(
         "runs": await store.snapshot(limit=limit),
         "db": "postgresql",
     }
+
+
+@router.get("/api/load-probes", dependencies=[Depends(require_admin)])
+async def load_probes(
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    return await request.app.state.load_probes.snapshot(limit=limit)
+
+
+@router.post("/api/load-probes", dependencies=[Depends(require_admin)])
+async def start_load_probe(payload: LoadProbeStart, request: Request):
+    settings = request.app.state.settings
+    if payload.requests_per_minute > settings.load_probe_max_rpm:
+        raise HTTPException(
+            status_code=422,
+            detail=f"requests_per_minute cannot exceed {settings.load_probe_max_rpm}",
+        )
+    if payload.in_flight > settings.load_probe_max_in_flight:
+        raise HTTPException(
+            status_code=422,
+            detail=f"in_flight cannot exceed {settings.load_probe_max_in_flight}",
+        )
+    try:
+        return await request.app.state.load_probes.start(
+            kind=payload.kind,
+            requests_per_minute=payload.requests_per_minute,
+            in_flight=payload.in_flight,
+            duration_seconds=payload.duration_seconds,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/load-probes/{run_id}/stop", dependencies=[Depends(require_admin)])
+async def stop_load_probe(run_id: str, request: Request):
+    result = await request.app.state.load_probes.stop(run_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Load probe not found or already finished")
+    return result
 
 
 @router.get("/api/clients", dependencies=[Depends(require_admin)])
@@ -460,6 +502,7 @@ async def list_jobs(
     status: str | None = Query(default=None),
     owner_user_id: str | None = Query(default=None),
     owner_client_id: str | None = Query(default=None),
+    marketplace: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
@@ -467,6 +510,7 @@ async def list_jobs(
         status=status,
         owner_user_id=owner_user_id,
         owner_client_id=owner_client_id,
+        marketplace=marketplace,
         limit=limit,
         offset=offset,
     )
@@ -556,12 +600,14 @@ async def list_products(
     request: Request,
     q: str | None = Query(default=None, max_length=200),
     stale: bool = Query(default=False),
+    marketplace: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
     return await _cache(request).list_products(
         query=q,
         stale_only=stale,
+        marketplace=marketplace,
         ttl_seconds=request.app.state.settings.cache_ttl_seconds,
         limit=limit,
         offset=offset,
@@ -604,9 +650,8 @@ async def refresh_product(marketplace: str, asin: str, request: Request):
                 headers={"Retry-After": "3600"},
             )
 
-    url = record.get("canonical_url") or request.app.state.settings.amazon_product_url_template.format(
-        asin=asin
-    )
+    market = MARKETPLACES.get(marketplace)
+    url = record.get("canonical_url") or (market.product_url(asin) if market else f"https://www.amazon.ae/dp/{asin}")
     spec = JobSpec(
         job_id=job_id,
         url=url,

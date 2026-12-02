@@ -61,6 +61,12 @@ class Settings(BaseSettings):
     tmp_dir: Path = Path("data/tmp")
     cookie_dir: Path = Path("data/cookies")
     block_probe_out_dir: Path = Path("data/block_probe")
+    load_probe_latency_seconds: int = 300
+    load_probe_throughput_seconds: int = 3600
+    load_probe_max_rpm: int = 30
+    load_probe_max_in_flight: int = 10
+    variant_enrichment_max: int = 10
+    variant_enrichment_concurrency: int = 3
     hourly_sweep_out_dir: Path = Path("data/hourly_sweep")
     vless_output_dir: Path = Path("config/xray")
     celery_beat_schedule: Path = Path("data/celerybeat-schedule")
@@ -86,13 +92,22 @@ class Settings(BaseSettings):
     block_retire_after: int = 4
     allow_unverified_exits: bool = False
     warmup_enabled: bool = False
-    referer: str = "https://www.amazon.ae/"
-    amazon_homepage: str = "https://www.amazon.ae/"
-    amazon_product_url_template: str = "https://www.amazon.ae/dp/{asin}"
+    amazon_marketplaces: str = "ae,com"
+    amazon_ae_hosts: str = "amazon.ae,www.amazon.ae,m.amazon.ae"
+    amazon_ae_currency: str = "AED"
+    amazon_ae_domain: str = "www.amazon.ae"
+    amazon_ae_homepage: str = "https://www.amazon.ae/"
+    amazon_ae_prefer_geo: str = "AE"
+    amazon_ae_accept_language: str = "en-AE,en;q=0.9,ar;q=0.8"
+    amazon_com_hosts: str = "amazon.com,www.amazon.com,m.amazon.com"
+    amazon_com_currency: str = "USD"
+    amazon_com_domain: str = "www.amazon.com"
+    amazon_com_homepage: str = "https://www.amazon.com/"
+    amazon_com_prefer_geo: str = "US"
+    amazon_com_accept_language: str = "en-US,en;q=0.9"
     exit_discovery_url: str = "https://ifconfig.me/ip"
     egress_cooldown_seconds: int = 1800
     max_fetch_attempts: int = 3
-    prefer_geo: str = "AE"
     curl_binary: str = "curl"
 
     wait_ms_default: int = 25000
@@ -143,8 +158,6 @@ class Settings(BaseSettings):
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     )
-    accept_language: str = "en-AE,en;q=0.9,ar;q=0.8"
-
     job_retention_seconds: int = 3600
 
     @property
@@ -179,7 +192,3 @@ class Settings(BaseSettings):
     @property
     def celery_broker_url(self) -> str:
         return f"{self._redis_base()}/{self.celery_broker_db}"
-
-    @property
-    def amazon_product_url(self) -> str:
-        return self.amazon_product_url_template

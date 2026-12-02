@@ -1,8 +1,15 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+class LoadProbeStart(BaseModel):
+    kind: Literal["latency", "throughput"]
+    requests_per_minute: int = Field(default=20, ge=1)
+    in_flight: int = Field(default=8, ge=1)
+    duration_seconds: int | None = Field(default=None, ge=1, le=172800)
 
 
 class Money(BaseModel):
@@ -63,6 +70,7 @@ class VariantOption(BaseModel):
     swatch_image_url: str | None = None
     price: Money | None = None
     image: str | None = None
+    availability: str | None = None
     selected: bool = False
 
 

@@ -16,11 +16,34 @@ DB_USER="${POSTGRES_USER:?Set POSTGRES_USER in .env}"
 DB_PASSWORD="${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
 TEST_DB_NAME="${POSTGRES_TEST_DB:-}"
 
+tune_conf() {
+  local marker="# --- memory-tuned (amazon-ae-mvp) ---"
+  if grep -qF "$marker" "$PGDATA/postgresql.conf" 2>/dev/null; then
+    return 0
+  fi
+  {
+    echo
+    echo "$marker"
+    echo "max_connections = 40"
+    echo "shared_buffers = 128MB"
+    echo "work_mem = 4MB"
+    echo "maintenance_work_mem = 32MB"
+    echo "effective_cache_size = 256MB"
+    echo "wal_buffers = 8MB"
+    echo "temp_buffers = 8MB"
+    echo "max_wal_size = 512MB"
+    echo "min_wal_size = 80MB"
+    echo "checkpoint_completion_target = 0.9"
+    echo "random_page_cost = 1.1"
+  } >> "$PGDATA/postgresql.conf"
+}
+
 start() {
   mkdir -p "$PGSOCKET" "$(dirname "$PGLOG")"
   if [ ! -f "$PGDATA/PG_VERSION" ]; then
     "$PG_BIN/initdb" -D "$PGDATA" -U postgres --auth-local=trust --auth-host=trust --encoding=UTF8
   fi
+  tune_conf
   "$PG_BIN/pg_ctl" -D "$PGDATA" -o "-p $PGPORT -h $PGHOST -k $PGSOCKET" -l "$PGLOG" start
   psql -h "$PGSOCKET" -p "$PGPORT" -U postgres -d postgres \
     -v ON_ERROR_STOP=1 -v role="$DB_USER" -v pass="$DB_PASSWORD" <<'SQL'

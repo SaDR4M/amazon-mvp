@@ -71,7 +71,11 @@ class JobExecutor:
             return {"job_id": job_id, "status": "dead"}
 
         try:
-            product = await self.service.resolve(job["url"], refresh=bool(job["refresh"]))
+            product = await self.service.resolve(
+                job["url"],
+                refresh=bool(job["refresh"]),
+                enrich_variants=bool(job.get("enrich_variants")),
+            )
             if job["quota_reserved"]:
                 try:
                     await self.quota.consume(job_id)

@@ -1,0 +1,26 @@
+[Unit]
+Description=amazon-ae Celery worker
+After=network.target postgresql.service redis-server.service amazon-ae-singbox.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=amazon-ae
+Group=amazon-ae
+WorkingDirectory=/opt/amazon-ae
+EnvironmentFile=/opt/amazon-ae/.env
+ExecStart=/opt/amazon-ae/.venv/bin/celery -A app.celery_app.celery_app worker -Q resolve,maintenance -c 1 --loglevel=INFO -n worker1@%h
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/amazon-ae/data
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=350M
+
+[Install]
+WantedBy=multi-user.target

@@ -288,6 +288,7 @@ class ApiStore:
         latency_ms: int,
         asin: str | None,
         cache_hit: bool,
+        marketplace: str | None = None,
     ) -> None:
         ts = utcnow()
         day = as_date(ts)
@@ -295,6 +296,7 @@ class ApiStore:
         async with self.db.session() as session:
             session.add(
                 ApiEvent(
+                    marketplace=marketplace,
                     client_id=client_id,
                     user_id=user_id,
                     key_id=key_id,

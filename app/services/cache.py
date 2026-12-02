@@ -134,6 +134,7 @@ class ProductCache:
         *,
         query: str | None = None,
         stale_only: bool = False,
+        marketplace: str | None = None,
         ttl_seconds: int = 600,
         limit: int = 50,
         offset: int = 0,
@@ -150,6 +151,8 @@ class ProductCache:
                     Product.title.ilike(term),
                 )
             )
+        if marketplace:
+            filters.append(Product.marketplace == marketplace)
         if stale_only:
             filters.append(Product.fetched_at < utcnow() - timedelta(seconds=ttl_seconds))
 

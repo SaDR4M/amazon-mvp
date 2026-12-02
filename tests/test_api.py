@@ -54,13 +54,34 @@ def test_invalid_url_is_422(client) -> None:
     assert response.json()["error"]["code"] == "UNSUPPORTED_MARKETPLACE"
 
 
-def test_enrich_variants_is_not_implemented(client) -> None:
+def test_enrich_variants_fills_variant_prices(client) -> None:
     response = client.post(
         "/v1/products/resolve",
         json={"url": EXAMPLE, "enrich_variants": True},
     )
-    assert response.status_code == 501
-    assert response.json()["error"]["code"] == "NOT_IMPLEMENTED"
+    assert response.status_code == 200
+    body = response.json()
+    assert body["enrichment"] == "variants"
+    assert len(body["variant_options"]) == 9
+    for option in body["variant_options"]:
+        assert option["price"] is not None
+        assert option["price"]["amount"] == "197.98"
+        assert option["image"]
+
+
+def test_enrich_cached_product_uses_parent_cache(client) -> None:
+    first = client.post("/v1/products/resolve", json={"url": EXAMPLE})
+    assert first.status_code == 200
+    assert first.json()["enrichment"] == "none"
+
+    enriched = client.post(
+        "/v1/products/resolve",
+        json={"url": EXAMPLE, "enrich_variants": True},
+    )
+    assert enriched.status_code == 200
+    body = enriched.json()
+    assert body["enrichment"] == "variants"
+    assert all(option["price"] for option in body["variant_options"])
 
 
 def test_wait_zero_returns_job_and_job_completes(client) -> None:

@@ -20,7 +20,7 @@ class MockFetcher:
                 return handle.read()
         return self.fixture_path.read_text(encoding="utf-8", errors="ignore")
 
-    async def fetch(self, url: str) -> FetchResult:
+    async def fetch(self, url: str, *, marketplace: str = "ae") -> FetchResult:
         return FetchResult(html=self._load(), egress="mock", elapsed_ms=0)
 
     async def close(self) -> None:

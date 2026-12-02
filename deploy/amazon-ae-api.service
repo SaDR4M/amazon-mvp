@@ -1,0 +1,26 @@
+[Unit]
+Description=amazon-ae product resolver API
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=amazon-ae
+Group=amazon-ae
+WorkingDirectory=/opt/amazon-ae
+EnvironmentFile=/opt/amazon-ae/.env
+ExecStart=/opt/amazon-ae/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8021 --workers 1 --no-access-log
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/amazon-ae/data
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target

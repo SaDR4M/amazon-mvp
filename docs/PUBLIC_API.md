@@ -148,7 +148,8 @@ curl -s -X POST http://127.0.0.1:8000/v1/products/resolve \
 - `200` — product returned.
 - `202` — still queued; poll the returned `job_id`.
 - `refresh=true` bypasses the 10-minute cache.
-- `enrich_variants=true` is not implemented (`501`).
+- `enrich_variants=true` fills per-variant prices/images by fetching each
+  non-selected variant page (max 10, 3 concurrent); expect N+1 fetches and higher latency.
 - The response includes `price.discount_amount` and `price.discount_percent`.
 - `selected.shipping` includes delivery location, free/paid cost, delivery
   estimate, standard/express options, and `prime_eligible`/`prime_delivery_time`.

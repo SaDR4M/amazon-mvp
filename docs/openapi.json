@@ -8,7 +8,7 @@
   "servers": [
     {
       "url": "http://127.0.0.1:8000",
-      "description": "Local development"
+      "description": "dev"
     }
   ],
   "paths": {
@@ -543,7 +543,7 @@
           "products"
         ],
         "summary": "Resolve an Amazon.ae product/variant URL",
-        "description": "Validates the URL, extracts the ASIN, and fetches exactly one product page. Returns 200 when the fetch finishes within `wait_ms`; otherwise returns 202 with a `job_id` that can be polled via `/v1/jobs/{job_id}`.\n\nSet `wait_ms=0` to always return a job immediately. `enrich_variants=true` is not implemented and returns 501.",
+        "description": "Validates the URL, extracts the ASIN, and fetches exactly one product page. Returns 200 when the fetch finishes within `wait_ms`; otherwise returns 202 with a `job_id` that can be polled via `/v1/jobs/{job_id}`.\n\nSet `wait_ms=0` to always return a job immediately. `enrich_variants=true` fills per-variant prices with one fetch per variant (max 10).",
         "operationId": "resolve_product_v1_products_resolve_post",
         "security": [
           {
@@ -1290,6 +1290,150 @@
               "minimum": 1,
               "default": 20,
               "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/load-probes": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Load Probes",
+        "operationId": "load_probes_admin_api_load_probes_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Start Load Probe",
+        "operationId": "start_load_probe_admin_api_load_probes_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoadProbeStart"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/load-probes/{run_id}/stop": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Stop Load Probe",
+        "operationId": "stop_load_probe_admin_api_load_probes__run_id__stop_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
             }
           }
         ],
@@ -3413,6 +3557,48 @@
         ],
         "title": "JobView"
       },
+      "LoadProbeStart": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "latency",
+              "throughput"
+            ],
+            "title": "Kind"
+          },
+          "requests_per_minute": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Requests Per Minute",
+            "default": 20
+          },
+          "in_flight": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "In Flight",
+            "default": 8
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 7200.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "title": "LoadProbeStart"
+      },
       "LoginRequest": {
         "properties": {
           "email": {
@@ -4190,6 +4376,17 @@
               }
             ],
             "title": "Image"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Availability"
           },
           "selected": {
             "type": "boolean",
