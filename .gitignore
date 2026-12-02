@@ -13,3 +13,6 @@ config/singbox/
 
 # Celery Beat schedule files
 celerybeat-schedule*
+
+# Python build artifacts
+*.egg-info/
