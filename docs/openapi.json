@@ -763,11 +763,9 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "Only amazon.ae is supported.",
               "default": "amazon.ae",
               "title": "Marketplace"
-            },
-            "description": "Only amazon.ae is supported."
+            }
           }
         ],
         "responses": {
@@ -1411,6 +1409,66 @@
         }
       }
     },
+    "/admin/api/load-probes/{run_id}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Load Probe Detail",
+        "operationId": "load_probe_detail_admin_api_load_probes__run_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "attempts_limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 0,
+              "default": 200,
+              "title": "Attempts Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/load-probes/{run_id}/stop": {
       "post": {
         "tags": [
@@ -1457,6 +1515,33 @@
             }
           }
         }
+      }
+    },
+    "/admin/api/system/metrics": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "System Metrics",
+        "operationId": "system_metrics_admin_api_system_metrics_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "AdminToken": []
+          }
+        ]
       }
     },
     "/admin/api/clients": {
@@ -2461,6 +2546,22 @@
             }
           },
           {
+            "name": "marketplace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Marketplace"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -2718,6 +2819,22 @@
               "type": "boolean",
               "default": false,
               "title": "Stale"
+            }
+          },
+          {
+            "name": "marketplace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Marketplace"
             }
           },
           {
@@ -3583,7 +3700,7 @@
             "anyOf": [
               {
                 "type": "integer",
-                "maximum": 7200.0,
+                "maximum": 172800.0,
                 "minimum": 1.0
               },
               {
@@ -3591,6 +3708,15 @@
               }
             ],
             "title": "Duration Seconds"
+          },
+          "runner": {
+            "type": "string",
+            "enum": [
+              "api",
+              "durable"
+            ],
+            "title": "Runner",
+            "default": "api"
           }
         },
         "type": "object",

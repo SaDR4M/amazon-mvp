@@ -10,6 +10,7 @@ class LoadProbeStart(BaseModel):
     requests_per_minute: int = Field(default=20, ge=1)
     in_flight: int = Field(default=8, ge=1)
     duration_seconds: int | None = Field(default=None, ge=1, le=172800)
+    runner: Literal["api", "durable"] = "api"
 
 
 class Money(BaseModel):

@@ -28,10 +28,11 @@ import os
 import signal
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from app.config import Settings
 from app.db.converters import as_iso, utcnow
@@ -107,6 +108,7 @@ class SoakRunner:
         self.deadline_epoch = self.started_epoch
         self.run_id = ""
         self.stop = asyncio.Event()
+        self.shutdown = asyncio.Event()
 
     # ----- lifecycle -----
     def _fresh_run(self, hours: float, rpm: int, concurrency: int) -> None:
@@ -259,6 +261,183 @@ class SoakRunner:
         except asyncio.TimeoutError:
             pass
 
+    # ----- durable control mode -----
+    async def _watch_stop_requested(self) -> None:
+        """Poll the DB for an admin stop request and trigger the local stop event."""
+        while True:
+            await asyncio.sleep(1.5)
+            item = await self.store.get_run(self.run_id, attempts_limit=0)
+            if item is not None and item["run"].get("stop_requested"):
+                logger.info("stop requested for run %s", self.run_id)
+                self.stop.set()
+                return
+
+    async def _load_run_state(self, view: dict[str, Any]) -> None:
+        run = view["run"]
+        self.run_id = run["id"]
+        self.counts = {
+            "success": int(run.get("successes") or 0),
+            "blocked": int(run.get("blocks") or 0),
+            "errors": int(run.get("errors") or 0),
+            "not_found": int(run.get("not_found") or 0),
+        }
+        self.last_error = run.get("last_error")
+        started = run.get("started_at")
+        self.started_epoch = (
+            datetime.fromisoformat(started).timestamp() if started else time.time()
+        )
+        self.deadline_epoch = self.started_epoch + int(run.get("duration_s") or 3600)
+        self.seq = 0
+        self.latencies = []
+        async with self.db.session() as session:
+            self.seq = int(
+                await session.scalar(
+                    select(func.coalesce(func.max(LoadProbeAttempt.seq), 0)).where(
+                        LoadProbeAttempt.run_id == self.run_id
+                    )
+                )
+                or 0
+            )
+            self.latencies = [
+                int(value)
+                for value in (
+                    await session.scalars(
+                        select(LoadProbeAttempt.latency_ms)
+                        .where(LoadProbeAttempt.run_id == self.run_id)
+                        .where(LoadProbeAttempt.classification == "success")
+                        .where(LoadProbeAttempt.latency_ms.is_not(None))
+                        .order_by(LoadProbeAttempt.seq.desc())
+                        .limit(20000)
+                    )
+                ).all()
+                if value is not None
+            ]
+        self.jsonl_file = self.state_dir / f"run_{self.run_id}.jsonl"
+        self._save_state("running")
+        logger.info(
+            "resumed run %s at seq=%s status=%s (%.0fs remaining)",
+            self.run_id,
+            self.seq,
+            run.get("status"),
+            max(0, self.deadline_epoch - time.time()),
+        )
+
+    async def _run_active(self, view: dict[str, Any]) -> None:
+        run = view["run"]
+        self.stop.clear()
+        await self._load_run_state(view)
+        if self.shutdown.is_set():
+            return
+        rpm = max(1, int(run.get("requests_per_minute") or 2))
+        concurrency = max(1, int(run.get("in_flight") or 1))
+
+        watcher = asyncio.create_task(self._watch_stop_requested())
+        interval = 60.0 / rpm
+        next_tick = time.monotonic()
+        sem = asyncio.Semaphore(concurrency)
+        tasks: set[asyncio.Task[None]] = set()
+        try:
+            while time.time() < self.deadline_epoch and not self.stop.is_set():
+                task = asyncio.create_task(self._attempt(sem))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+                next_tick += interval
+                delay = next_tick - time.monotonic()
+                if delay > 0:
+                    await self._wait(delay)
+                else:
+                    await asyncio.sleep(0)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+        latest = await self.store.get_run(self.run_id, attempts_limit=0)
+        stop_requested = bool(
+            latest is not None and latest["run"].get("stop_requested")
+        )
+        await self._persist_progress()
+        if stop_requested:
+            stats = _latency_stats(self.latencies)
+            await self.store.finish_run(
+                self.run_id,
+                status="stopped",
+                total=sum(self.counts.values()),
+                successes=self.counts.get("success", 0),
+                blocks=self.counts.get("blocked", 0),
+                errors=self.counts.get("errors", 0),
+                not_found=self.counts.get("not_found", 0),
+                projected_daily=None,
+                pool_daily_cap=None,
+                last_error="stopped by admin",
+                **stats,
+            )
+            self._save_state("stopped")
+            logger.info("run %s stopped by admin at seq=%s", self.run_id, self.seq)
+            if not self.shutdown.is_set():
+                self.stop.clear()
+            return
+        if self.stop.is_set() and time.time() < self.deadline_epoch:
+            # Service shutdown: keep the row running so the next process resumes it.
+            self._save_state("running")
+            logger.info("run %s paused at seq=%s; restart to resume", self.run_id, self.seq)
+            return
+        stats = _latency_stats(self.latencies)
+        await self.store.finish_run(
+            self.run_id,
+            status="completed",
+            total=sum(self.counts.values()),
+            successes=self.counts.get("success", 0),
+            blocks=self.counts.get("blocked", 0),
+            errors=self.counts.get("errors", 0),
+            not_found=self.counts.get("not_found", 0),
+            projected_daily=None,
+            pool_daily_cap=None,
+            last_error=self.last_error,
+            **stats,
+        )
+        self._save_state("completed")
+        logger.info("run %s completed at seq=%s", self.run_id, self.seq)
+
+    async def run_control(self) -> int:
+        """Run queued durable load tests until the service is stopped."""
+        await self.fetcher.initialize()
+        logger.info("discovering exits before durable runner...")
+        discovery = await self.fetcher.discover_exit_ips(force=True)
+        logger.info(
+            "exit discovery: %s",
+            {k: discovery.get(k) for k in ("checked", "found", "exit_ips")},
+        )
+
+        loop = asyncio.get_running_loop()
+
+        def _on_signal() -> None:
+            self.shutdown.set()
+            self.stop.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _on_signal)
+            except NotImplementedError:
+                pass
+
+        logger.info("durable runner ready; waiting for queued load tests")
+        while not self.shutdown.is_set():
+            view = await self.store.get_running_durable()
+            if view is None:
+                view = await self.store.claim_next_queued()
+            if view is None:
+                await self._wait(2.0)
+                continue
+            logger.info("claimed durable run %s", view["run"]["id"])
+            await self._run_active(view)
+        logger.info("durable runner shutting down")
+        return 0
+
     # ----- entrypoints -----
     async def run(self, *, hours: float, rpm: int, concurrency: int, once: bool) -> int:
         await self.fetcher.initialize()
@@ -274,6 +453,7 @@ class SoakRunner:
                 duration_s=int(hours * 3600),
                 requests_per_minute=rpm,
                 in_flight=concurrency,
+                runner="durable",
             )
             self.jsonl_file = self.state_dir / f"run_{self.run_id}.jsonl"
             await self._attempt(asyncio.Semaphore(1))
@@ -311,6 +491,7 @@ class SoakRunner:
                 duration_s=int(hours * 3600),
                 requests_per_minute=rpm,
                 in_flight=concurrency,
+                runner="durable",
             )
             logger.info(
                 "started run %s duration=%.0fh rpm=%s concurrency=%s",
@@ -377,7 +558,12 @@ async def print_status(db: Database) -> int:
     async with db.session() as session:
         run = await session.scalar(
             select(LoadProbeRun)
-            .where(LoadProbeRun.kind == KIND)
+            .where(
+                or_(
+                    LoadProbeRun.kind == KIND,
+                    LoadProbeRun.runner == "durable",
+                )
+            )
             .order_by(LoadProbeRun.started_at.desc())
             .limit(1)
         )
@@ -427,6 +613,11 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--status", action="store_true", help="print the latest soak run and exit")
     parser.add_argument("--once", action="store_true", help="run one attempt then exit")
+    parser.add_argument(
+        "--control",
+        action="store_true",
+        help="run queued durable load tests started from the admin UI",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -451,6 +642,8 @@ def main() -> int:
             )
             runner = SoakRunner(settings, db, fetcher)
             try:
+                if args.control:
+                    return await runner.run_control()
                 return await runner.run(
                     hours=args.hours,
                     rpm=args.rpm,

@@ -396,7 +396,10 @@ class LoadProbeRun(Base):
     """A timed load test run (latency sample or sustained throughput)."""
 
     __tablename__ = "load_probe_runs"
-    __table_args__ = (Index("ix_load_probe_runs_started", "started_at"),)
+    __table_args__ = (
+        Index("ix_load_probe_runs_started", "started_at"),
+        Index("ix_load_probe_runs_status_runner", "status", "runner"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -419,9 +422,16 @@ class LoadProbeRun(Base):
     projected_daily: Mapped[int | None] = mapped_column(Integer)
     pool_daily_cap: Mapped[int | None] = mapped_column(Integer)
     last_error: Mapped[str | None] = mapped_column(Text)
+    # api = runs inside the API process; durable = claimed by the soak runner.
+    runner: Mapped[str | None] = mapped_column(String(16))
+    stop_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    requested_by: Mapped[str | None] = mapped_column(String(64))
 
+    # Attempts are fetched explicitly with a LIMIT; never eager-load the whole run.
     attempts: Mapped[list[LoadProbeAttempt]] = relationship(
-        back_populates="run", cascade="all, delete-orphan", lazy="selectin"
+        back_populates="run", cascade="all, delete-orphan", lazy="select"
     )
 
 

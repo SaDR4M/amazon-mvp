@@ -8,8 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import selectinload
+from sqlalchemy import or_, select, update
 
 from app.config import Settings
 from app.db.converters import as_iso, utcnow
@@ -31,6 +30,11 @@ logger = logging.getLogger(__name__)
 
 LOAD_PROBE_KINDS = ("latency", "throughput")
 RUNNING_STATUS = "running"
+QUEUED_STATUS = "queued"
+STOPPED_STATUS = "stopped"
+TERMINAL_STATUSES = frozenset({"completed", "stopped", "error", "cancelled"})
+API_RUNNER = "api"
+DURABLE_RUNNER = "durable"
 
 
 @dataclass
@@ -78,17 +82,22 @@ class LoadProbeStore:
         duration_s: int,
         requests_per_minute: int | None,
         in_flight: int,
+        runner: str = API_RUNNER,
+        status: str = RUNNING_STATUS,
+        requested_by: str | None = None,
     ) -> None:
         async with self.db.session() as session:
             session.add(
                 LoadProbeRun(
                     id=run_id,
                     kind=kind,
-                    status=RUNNING_STATUS,
+                    status=status,
                     started_at=utcnow(),
                     duration_s=duration_s,
                     requests_per_minute=requests_per_minute,
                     in_flight=in_flight,
+                    runner=runner,
+                    requested_by=requested_by,
                 )
             )
             await session.commit()
@@ -200,11 +209,21 @@ class LoadProbeStore:
             await session.commit()
 
     async def mark_stale_runs_stopped(self) -> int:
+        """Mark API-owned runs stopped after a restart.
+
+        Durable runs are owned by the soak runner and must survive API restarts.
+        """
         async with self.db.session() as session:
             result = await session.execute(
                 update(LoadProbeRun)
                 .where(LoadProbeRun.status == RUNNING_STATUS)
                 .where(LoadProbeRun.kind.in_(LOAD_PROBE_KINDS))
+                .where(
+                    or_(
+                        LoadProbeRun.runner.is_(None),
+                        LoadProbeRun.runner != DURABLE_RUNNER,
+                    )
+                )
                 .values(
                     status="stopped",
                     finished_at=utcnow(),
@@ -220,44 +239,151 @@ class LoadProbeStore:
             await session.execute(
                 update(LoadProbeRun)
                 .where(LoadProbeRun.id == run_id)
-                .values(status=RUNNING_STATUS, finished_at=None)
+                .values(status=RUNNING_STATUS, finished_at=None, stop_requested=False)
             )
             await session.commit()
+
+    async def set_stop_requested(self, run_id: str, requested: bool = True) -> None:
+        async with self.db.session() as session:
+            await session.execute(
+                update(LoadProbeRun)
+                .where(LoadProbeRun.id == run_id)
+                .values(stop_requested=requested)
+            )
+            await session.commit()
+
+    async def mark_stopped(self, run_id: str, reason: str) -> None:
+        async with self.db.session() as session:
+            await session.execute(
+                update(LoadProbeRun)
+                .where(LoadProbeRun.id == run_id)
+                .where(LoadProbeRun.status.notin_(TERMINAL_STATUSES))
+                .values(
+                    status=STOPPED_STATUS,
+                    finished_at=utcnow(),
+                    stop_requested=True,
+                    last_error=reason,
+                )
+            )
+            await session.commit()
+
+    async def claim_next_queued(self, runner: str = DURABLE_RUNNER) -> dict[str, Any] | None:
+        """Atomically claim the oldest queued run for a durable runner."""
+        async with self.db.session() as session:
+            queued = (
+                select(LoadProbeRun.id)
+                .where(LoadProbeRun.status == QUEUED_STATUS)
+                .where(LoadProbeRun.runner == runner)
+                .order_by(LoadProbeRun.started_at.asc(), LoadProbeRun.id.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            result = await session.execute(
+                update(LoadProbeRun)
+                .where(LoadProbeRun.id.in_(queued))
+                .values(
+                    status=RUNNING_STATUS,
+                    started_at=utcnow(),
+                    finished_at=None,
+                    stop_requested=False,
+                )
+                .returning(LoadProbeRun.id)
+            )
+            run_id = result.scalar_one_or_none()
+            await session.commit()
+        if run_id is None:
+            return None
+        return await self.get_run(run_id, attempts_limit=0)
+
+    async def get_running_durable(self) -> dict[str, Any] | None:
+        async with self.db.session() as session:
+            run_id = await session.scalar(
+                select(LoadProbeRun.id)
+                .where(LoadProbeRun.status == RUNNING_STATUS)
+                .where(LoadProbeRun.runner == DURABLE_RUNNER)
+                .order_by(LoadProbeRun.started_at.desc())
+                .limit(1)
+            )
+        if run_id is None:
+            return None
+        return await self.get_run(run_id, attempts_limit=0)
+
+    async def get_pending_durable(self) -> dict[str, Any] | None:
+        async with self.db.session() as session:
+            run_id = await session.scalar(
+                select(LoadProbeRun.id)
+                .where(LoadProbeRun.status.in_((QUEUED_STATUS, RUNNING_STATUS)))
+                .where(LoadProbeRun.runner == DURABLE_RUNNER)
+                .order_by(LoadProbeRun.started_at.asc())
+                .limit(1)
+            )
+        if run_id is None:
+            return None
+        return await self.get_run(run_id, attempts_limit=0)
 
     async def get_run(self, run_id: str, attempts_limit: int = 200) -> dict[str, Any] | None:
         async with self.db.session() as session:
             run = await session.scalar(
-                select(LoadProbeRun)
-                .options(selectinload(LoadProbeRun.attempts))
-                .where(LoadProbeRun.id == run_id)
+                select(LoadProbeRun).where(LoadProbeRun.id == run_id)
             )
-        if run is None:
-            return None
+            if run is None:
+                return None
+            attempts: list[LoadProbeAttempt] = []
+            if attempts_limit > 0:
+                attempts = list(
+                    (
+                        await session.scalars(
+                            select(LoadProbeAttempt)
+                            .where(LoadProbeAttempt.run_id == run_id)
+                            .order_by(LoadProbeAttempt.seq.desc())
+                            .limit(attempts_limit)
+                        )
+                    ).all()
+                )
+                attempts.reverse()
         return {
             "run": self._run_view(run),
-            "attempts": [
-                self._attempt_view(attempt)
-                for attempt in sorted(run.attempts, key=lambda item: item.seq)[-attempts_limit:]
-            ],
+            "attempts": [self._attempt_view(attempt) for attempt in attempts],
         }
 
-    async def snapshot(self, limit: int = 20, attempts_limit: int = 200) -> list[dict[str, Any]]:
+    async def snapshot(
+        self,
+        limit: int = 20,
+        attempts_limit: int = 0,
+        include_attempts: bool = False,
+    ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 100))
         async with self.db.session() as session:
             rows = (
                 await session.scalars(
                     select(LoadProbeRun)
-                    .options(selectinload(LoadProbeRun.attempts))
-                    .order_by(LoadProbeRun.started_at.desc())
+                    .order_by(LoadProbeRun.started_at.desc().nullslast(), LoadProbeRun.id.desc())
                     .limit(limit)
                 )
             ).all()
+            attempts_by_run: dict[str, list[LoadProbeAttempt]] = {}
+            if include_attempts and attempts_limit > 0 and rows:
+                run_ids = [run.id for run in rows]
+                attempts = (
+                    await session.scalars(
+                        select(LoadProbeAttempt)
+                        .where(LoadProbeAttempt.run_id.in_(run_ids))
+                        .order_by(
+                            LoadProbeAttempt.run_id.asc(),
+                            LoadProbeAttempt.seq.desc(),
+                        )
+                    )
+                ).all()
+                for attempt in attempts:
+                    bucket = attempts_by_run.setdefault(attempt.run_id, [])
+                    if len(bucket) < attempts_limit:
+                        bucket.append(attempt)
         return [
             {
                 "run": self._run_view(run),
                 "attempts": [
                     self._attempt_view(attempt)
-                    for attempt in sorted(run.attempts, key=lambda item: item.seq)[-attempts_limit:]
+                    for attempt in reversed(attempts_by_run.get(run.id, []))
                 ],
             }
             for run in rows
@@ -286,6 +412,9 @@ class LoadProbeStore:
             "projected_daily": run.projected_daily,
             "pool_daily_cap": run.pool_daily_cap,
             "last_error": run.last_error,
+            "runner": run.runner,
+            "stop_requested": bool(run.stop_requested),
+            "requested_by": run.requested_by,
         }
 
     def _attempt_view(self, attempt: LoadProbeAttempt) -> dict[str, Any]:
@@ -329,13 +458,14 @@ class LoadProbeManager:
         requests_per_minute: int = 20,
         in_flight: int = 8,
         duration_seconds: int | None = None,
+        runner: str = API_RUNNER,
+        requested_by: str | None = None,
     ) -> dict[str, Any]:
         if kind not in LOAD_PROBE_KINDS:
             raise ValueError(f"unsupported probe kind: {kind}")
+        if runner not in (API_RUNNER, DURABLE_RUNNER):
+            raise ValueError(f"unsupported probe runner: {runner}")
         async with self._lock:
-            if self._task is not None and not self._task.done():
-                raise RuntimeError("A load probe is already running")
-
             duration = duration_seconds or (
                 self.settings.load_probe_latency_seconds
                 if kind == "latency"
@@ -343,12 +473,44 @@ class LoadProbeManager:
             )
             rpm = None if kind == "latency" else max(1, int(requests_per_minute))
             run_id = f"lp_{uuid.uuid4().hex[:16]}"
+
+            if runner == DURABLE_RUNNER:
+                pending = await self.store.get_pending_durable()
+                if pending is not None:
+                    raise RuntimeError(
+                        f"A durable load test is already {pending['run']['status']} "
+                        f"({pending['run']['id']})"
+                    )
+                await self.store.create_run(
+                    run_id=run_id,
+                    kind=kind,
+                    duration_s=duration,
+                    requests_per_minute=rpm,
+                    in_flight=in_flight,
+                    runner=DURABLE_RUNNER,
+                    status=QUEUED_STATUS,
+                    requested_by=requested_by,
+                )
+                logger.info(
+                    "durable load probe queued id=%s kind=%s duration=%ss rpm=%s",
+                    run_id,
+                    kind,
+                    duration,
+                    rpm,
+                )
+                return await self._run_view(run_id)
+
+            if self._task is not None and not self._task.done():
+                raise RuntimeError("A load probe is already running")
+
             await self.store.create_run(
                 run_id=run_id,
                 kind=kind,
                 duration_s=duration,
                 requests_per_minute=rpm,
                 in_flight=in_flight,
+                runner=API_RUNNER,
+                requested_by=requested_by,
             )
             state = RunState(
                 run_id=run_id,
@@ -371,21 +533,57 @@ class LoadProbeManager:
             )
             return await self._run_view(run_id)
 
-    async def stop(self, run_id: str) -> dict[str, Any] | None:
+    async def stop(self, run_id: str) -> tuple[str, dict[str, Any] | None]:
+        """Request a stop and report what actually happened.
+
+        Returns ``(outcome, view)`` where outcome is one of ``stopped``,
+        ``requested``, ``already_finished`` or ``not_found``.
+        """
         async with self._lock:
             state = self._state
-            if state is None or state.run_id != run_id:
-                return None
-            state.stop_event.set()
-            logger.info("load probe stop requested id=%s", run_id)
-        return await self._run_view(run_id)
+            if (
+                state is not None
+                and state.run_id == run_id
+                and self._task is not None
+                and not self._task.done()
+            ):
+                state.stop_event.set()
+                await self.store.set_stop_requested(run_id, True)
+                logger.info("load probe stop requested id=%s", run_id)
+                return "stopped", await self.store.get_run(run_id, attempts_limit=0)
+
+        item = await self.store.get_run(run_id, attempts_limit=0)
+        if item is None:
+            return "not_found", None
+        status = str(item["run"]["status"])
+        if status in TERMINAL_STATUSES:
+            return "already_finished", item
+        if status == QUEUED_STATUS:
+            await self.store.mark_stopped(
+                run_id, "stopped before the durable runner claimed it"
+            )
+            return "stopped", await self.store.get_run(run_id, attempts_limit=0)
+        if item["run"].get("runner") == DURABLE_RUNNER:
+            await self.store.set_stop_requested(run_id, True)
+            logger.info("durable load probe stop requested id=%s", run_id)
+            return "requested", item
+
+        # An API-runner row with no live task (for example after a restart).
+        await self.store.mark_stopped(
+            run_id, "stopped by admin (runner was not active)"
+        )
+        return "stopped", await self.store.get_run(run_id, attempts_limit=0)
 
     async def snapshot(self, limit: int = 20) -> dict[str, Any]:
         runs = await self.store.snapshot(limit=limit)
         active = None
         if self._task is not None and not self._task.done() and self._state is not None:
             active = self._state.run_id
-        return {"runs": runs, "active": active}
+        return {
+            "runs": runs,
+            "active": active,
+            "pool_daily_cap": self._pool_daily_cap(),
+        }
 
     async def close(self) -> None:
         task = self._task

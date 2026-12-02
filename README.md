@@ -312,16 +312,28 @@ Not every imported outbound is healthy; check individual proxies with:
 
 ### Block lab
 
-The admin page runs two timed load tests in-process (no cache) and shows the
+The admin page runs timed load tests (no cache) and shows live and persisted
 results. Each test uses real Amazon fetches through the proxy pool, so it
 consumes daily budgets and may trigger cooldowns:
 
-- **Latency · 5 minutes** — sequential successful fetches; reports average,
-  p50 and p95 response time.
-- **Throughput · 1 hour** — sustained fetches at a target rate (max 30/min);
-  reports hourly success and a daily projection capped by the exit-IP budgets.
+- **Latency · 5 minutes** — sequential fetches; reports average, p50 and p95
+  response time. Runs inside the API process.
+- **Load test · custom duration** — sustained fetches at a target rate
+  (max 30/min) for 1–48 hours. Choose the **durable** runner (recommended) or
+  the API process. Durable runs are persisted in `load_probe_runs`, claimed by
+  the `amazon-ae-soak` service (`scripts/soak.py --control`), survive API
+  restarts, and can be stopped from the UI.
 
-Only one timed test can run at once, and it can be stopped from the UI.
+The form previews the projected fetch count against the exit-pool daily cap.
+Only one run can be live at a time (API or durable), and it can be stopped
+from the UI. The list endpoint returns run summaries only; the **Details**
+button loads the latest attempts for one run, so a 24-hour test with thousands
+of attempts does not slow the 3-second poll.
+
+The admin **System health** page shows live host CPU/memory and per-service
+CPU/memory for `amazon-ae-api`, `amazon-ae-worker`, `amazon-ae-beat`,
+`amazon-ae-next`, and `amazon-ae-soak`, sampled from cgroup v2 (including Celery
+child processes) with a `systemctl show` fallback.
 
 The page also shows read-only results from `scripts/block_probe.py`. That
 script deliberately drives one proxy until Amazon blocks it, then probes until

@@ -475,8 +475,10 @@ POST   /admin/api/egresses/{name}/test
 GET    /admin/api/usage?days=7
 GET    /admin/api/block-probes?limit=20
 GET    /admin/api/load-probes?limit=20
+GET    /admin/api/load-probes/{run_id}?attempts_limit=200
 POST   /admin/api/load-probes
 POST   /admin/api/load-probes/{run_id}/stop
+GET    /admin/api/system/metrics
 GET    /admin/api/exits
 POST   /admin/api/exits/{key}/reset
 POST   /admin/api/discover
@@ -541,16 +543,28 @@ curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"kind":"latency"}'
 
-# 1-hour throughput test at 20 requests/minute
+# Durable 24-hour load test at 5 requests/minute
 curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"kind":"throughput","requests_per_minute":20}'
+  -d '{"kind":"throughput","runner":"durable","requests_per_minute":5,"duration_seconds":86400}'
 ```
 
-`GET /admin/api/load-probes` returns runs and attempts; a run has
-`status`, `total_requests`, `successes`, `blocks`, `errors`,
-`avg_latency_ms`, `p50_latency_ms`, `p95_latency_ms`, and, for throughput
-tests, `projected_daily` plus `pool_daily_cap`.
+`POST` accepts `runner: "api" | "durable"` and `duration_seconds` (1…172800).
+Durable runs are queued and claimed by the `amazon-ae-soak` service; the API
+returns immediately with `status: "queued"`. `stop` accepts a run owned by the
+API process or a durable run (it sets `stop_requested`); it returns 409 when the
+run already finished and 404 only when the ID does not exist.
+
+`GET /admin/api/load-probes` returns run summaries only (no attempts) so a long
+run does not make the list slow. Use `GET /admin/api/load-probes/{run_id}` for
+the latest attempts. A run has `status`, `runner`, `stop_requested`,
+`total_requests`, `successes`, `blocks`, `errors`, `avg_latency_ms`,
+`p50_latency_ms`, `p95_latency_ms`, and, for throughput tests,
+`projected_daily` plus `pool_daily_cap`.
+
+`GET /admin/api/system/metrics` returns host CPU/memory and per-service CPU and
+memory for the five systemd units (`amazon-ae-api`, `-worker`, `-beat`,
+`-next`, `-soak`). It reads cgroup v2 with a `systemctl show` fallback.
 
 Add an egress:
 

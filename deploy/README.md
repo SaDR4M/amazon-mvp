@@ -23,7 +23,7 @@ Dedicated no-login user: `amazon-ae` (uid/gid created by the installer).
 | `amazon-ae-singbox` | `127.0.0.1:10001-10059` | egress proxies |
 | `amazon-ae-api` | `127.0.0.1:8021` | FastAPI resolver + admin API |
 | `amazon-ae-next` | `127.0.0.1:3002` | admin UI (Next.js standalone) |
-| `amazon-ae-soak` | — | durable 24-48h soak test |
+| `amazon-ae-soak` | — | durable load-test runner (queued from Block lab) |
 | `amazon-ae-worker` | — | Celery worker (optional; not needed for the soak) |
 | `amazon-ae-beat` | — | Celery beat (optional; not needed for the soak) |
 
@@ -55,29 +55,44 @@ journalctl -u amazon-ae-api -f
 journalctl -u amazon-ae-soak -f
 ```
 
-## Soak test (24-48h stability / durability)
+## Durable load tests (hours / RPM set from the UI)
 
-The soak runs outside the API process, so API restarts or crashes do not lose
-the run. Each attempt is written to `load_probe_runs` / `load_probe_attempts`,
-so the admin **Block lab** page shows it, and to `data/soak/run_<id>.jsonl`.
-A state file (`data/soak/state.json`) makes it resume after a crash.
+The runner runs outside the API process, so API restarts or crashes do not lose
+a run. Each attempt is written to `load_probe_runs` / `load_probe_attempts`, so
+the admin **Block lab** page shows live progress, and to
+`data/soak/run_<id>.jsonl`. A state file (`data/soak/state.json`) is kept for
+compatibility; the database row is the source of truth, and a runner restart
+resumes a running durable run.
+
+The unit runs `scripts/soak.py --control`: it polls for queued runs created by
+the admin UI, claims one atomically, and stops when the UI sets
+`stop_requested`. It does **not** auto-start a test on boot.
 
 ```bash
 soak-status                   # current progress + last attempts (any time)
 soak-log                      # follow the live log
 cat /opt/amazon-ae/data/soak/latest.json
 
-# change duration / rate, then restart
-systemctl edit amazon-ae-soak     # or edit the unit ExecStart
+# restart the runner (queued/running tests are preserved)
 systemctl restart amazon-ae-soak
 
-# stop / start
+# stop / start the runner
 systemctl stop amazon-ae-soak
 systemctl start amazon-ae-soak
 ```
 
-Default: 48 hours at 2 requests/minute (~5,760 attempts), which stays inside the
-per-exit daily budget.
+A test is started from **Block lab → Load test · custom duration**: set
+requests/minute (1–30), duration (1–48 h), and choose **Durable**. Example:
+5/min × 24 h = 7,200 fetches, inside a ~60-exit pool cap of ~9,000/day. Stop it
+from the UI; the runner finishes the current in-flight requests and marks the
+run `stopped`.
+
+Apply the schema before the first start:
+
+```bash
+cd /opt/amazon-ae && .venv/bin/alembic upgrade head
+systemctl restart amazon-ae-api amazon-ae-soak
+```
 
 ## Admin UI access
 

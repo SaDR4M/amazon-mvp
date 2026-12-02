@@ -238,23 +238,49 @@ async def start_load_probe(payload: LoadProbeStart, request: Request):
             status_code=422,
             detail=f"in_flight cannot exceed {settings.load_probe_max_in_flight}",
         )
+    admin_user = getattr(request.state, "admin_user", None) or {}
     try:
         return await request.app.state.load_probes.start(
             kind=payload.kind,
             requests_per_minute=payload.requests_per_minute,
             in_flight=payload.in_flight,
             duration_seconds=payload.duration_seconds,
+            runner=payload.runner,
+            requested_by=admin_user.get("id"),
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.get("/api/load-probes/{run_id}", dependencies=[Depends(require_admin)])
+async def load_probe_detail(
+    run_id: str,
+    request: Request,
+    attempts_limit: int = Query(default=200, ge=0, le=1000),
+):
+    item = await request.app.state.load_probes.store.get_run(
+        run_id, attempts_limit=attempts_limit
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Load probe not found")
+    return item
+
+
 @router.post("/api/load-probes/{run_id}/stop", dependencies=[Depends(require_admin)])
 async def stop_load_probe(run_id: str, request: Request):
-    result = await request.app.state.load_probes.stop(run_id)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Load probe not found or already finished")
-    return result
+    outcome, result = await request.app.state.load_probes.stop(run_id)
+    if outcome == "not_found":
+        raise HTTPException(status_code=404, detail="Load probe not found")
+    if outcome == "already_finished":
+        raise HTTPException(status_code=409, detail="Load probe already finished")
+    return {"outcome": outcome, **(result or {})}
+
+
+@router.get("/api/system/metrics", dependencies=[Depends(require_admin)])
+async def system_metrics(request: Request):
+    return await request.app.state.system_metrics.collect()
 
 
 @router.get("/api/clients", dependencies=[Depends(require_admin)])

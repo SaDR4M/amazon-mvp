@@ -65,12 +65,17 @@ def test_latency_load_probe_runs_and_records_attempts(tmp_path: Path) -> None:
         run = item["run"]
         assert run["kind"] == "latency"
         assert run["status"] == "completed"
+        assert run["runner"] == "api"
         assert run["total_requests"] >= 1
         assert run["successes"] >= 1
         assert run["avg_latency_ms"] is not None
         assert run["p95_latency_ms"] is not None
-        assert item["attempts"]
-        assert item["attempts"][0]["classification"] == "success"
+
+        detail = client.get(
+            f"/admin/api/load-probes/{run_id}", headers=headers
+        ).json()
+        assert detail["attempts"]
+        assert detail["attempts"][0]["classification"] == "success"
 
 
 def test_load_probe_stop_and_single_active_run(tmp_path: Path) -> None:
@@ -99,3 +104,75 @@ def test_load_probe_stop_and_single_active_run(tmp_path: Path) -> None:
 
         item = _wait_for_finish(client, headers, run_id)
         assert item["run"]["status"] == "stopped"
+
+        again = client.post(f"/admin/api/load-probes/{run_id}/stop", headers=headers)
+        assert again.status_code == 409
+
+        missing = client.post("/admin/api/load-probes/lp_missing/stop", headers=headers)
+        assert missing.status_code == 404
+
+
+def test_durable_run_is_queued_and_can_be_stopped(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings=settings, fetcher=MockFetcher(FIXTURE))
+    headers = {"X-Admin-Token": "secret"}
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/admin/api/load-probes",
+            headers=headers,
+            json={
+                "kind": "throughput",
+                "runner": "durable",
+                "requests_per_minute": 5,
+                "duration_seconds": 86400,
+            },
+        )
+        assert response.status_code == 200, response.text
+        run = response.json()["run"]
+        assert run["status"] == "queued"
+        assert run["runner"] == "durable"
+
+        duplicate = client.post(
+            "/admin/api/load-probes",
+            headers=headers,
+            json={
+                "kind": "throughput",
+                "runner": "durable",
+                "requests_per_minute": 5,
+                "duration_seconds": 60,
+            },
+        )
+        assert duplicate.status_code == 409
+
+        stopped = client.post(
+            f"/admin/api/load-probes/{run['id']}/stop", headers=headers
+        )
+        assert stopped.status_code == 200, stopped.text
+        assert stopped.json()["outcome"] == "stopped"
+
+        listing = client.get("/admin/api/load-probes", headers=headers).json()
+        row = next(
+            item["run"] for item in listing["runs"] if item["run"]["id"] == run["id"]
+        )
+        assert row["status"] == "stopped"
+
+
+def test_system_metrics_endpoint_shape(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings=settings, fetcher=MockFetcher(FIXTURE))
+    headers = {"X-Admin-Token": "secret"}
+
+    with TestClient(app) as client:
+        response = client.get("/admin/api/system/metrics", headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["host"]
+        assert len(body["services"]) == 5
+        assert {item["unit"] for item in body["services"]} >= {
+            "amazon-ae-api",
+            "amazon-ae-worker",
+            "amazon-ae-beat",
+            "amazon-ae-next",
+            "amazon-ae-soak",
+        }

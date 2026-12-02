@@ -47,6 +47,7 @@ from app.services.product import ProductService
 from app.services.quota import QuotaService
 from app.services.redis_cache import RedisCache
 from app.services.stats import Stats
+from app.services.system_metrics import SystemMetricsCollector
 from app.services.usage import UsageStore
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
             allow_remote_proxy=settings.allow_remote_proxy,
         )
         stats = Stats()
+        system_metrics = SystemMetricsCollector()
         active_fetcher = fetcher or _build_fetcher(settings, config_store, usage)
         initialize = getattr(active_fetcher, "initialize", None)
         if initialize is not None:
@@ -150,6 +152,7 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         app.state.quota = quota
         app.state.config_store = config_store
         app.state.stats = stats
+        app.state.system_metrics = system_metrics
         app.state.fetcher = active_fetcher
         app.state.service = service
         app.state.jobs = jobs
