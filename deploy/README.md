@@ -109,16 +109,56 @@ as `BOOTSTRAP_ADMIN_PASSWORD`; change it after first login).
 > Do not add an nginx vhost on this host without approval: ports 80/443 serve
 > live, unrelated sites.
 
-## Deploying updates
+## Deployment (GitHub is the source of truth)
+
+The backend checkout lives at `/opt/amazon-ae` and pulls from
+`git@github-amazon-mvp:SaDR4M/amazon-mvp.git`. Runtime files (`.env`, `data/`,
+`config/egresses.yaml`, `config/singbox/`, `bin/`, `.venv/`) are gitignored and
+are preserved by pulls.
+
+### One-time server setup
+
+Generate a read-only deploy key for the repository on the server and add the
+public key at **GitHub → repo → Settings → Deploy keys** (leave write access
+unchecked):
 
 ```bash
-rsync -az --delete \
-  --exclude '.venv' --exclude '__pycache__' --exclude '.git' \
-  --exclude 'data' --exclude '.env' --exclude '*.log' --exclude 'bin' \
-  ./ root@162.35.124.145:/opt/amazon-ae/
-systemctl restart amazon-ae-api
+ssh root@162.35.124.145
+ssh-keygen -t ed25519 -N "" -C "vps162 amazon-mvp deploy" \
+  -f /root/.ssh/amazon_mvp_deploy
+cat /root/.ssh/amazon_mvp_deploy.pub
 ```
 
-Frontend: build locally with `output: "standalone"`, then copy
-`.next/standalone` + `.next/static` to `/opt/amazon-ae-next` and restart
-`amazon-ae-next`.
+Add this to `/root/.ssh/config`:
+
+```sshconfig
+Host github-amazon-mvp
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/amazon_mvp_deploy
+  IdentitiesOnly yes
+```
+
+Then convert the existing directory into a checkout. **Back up the code first**
+(the runtime files are ignored and stay in place):
+
+```bash
+cd /opt/amazon-ae
+tar czf /root/amazon-ae-code-$(date -u +%Y%m%dT%H%M%SZ).tar.gz \
+  --exclude=.venv --exclude=data --exclude=config --exclude=.env .
+git init
+git remote add origin git@github-amazon-mvp:SaDR4M/amazon-mvp.git
+git fetch origin
+git reset --hard origin/main
+git branch -M main
+git branch --set-upstream-to=origin/main main
+```
+
+### Every deploy
+
+```bash
+/opt/amazon-ae/deploy/update.sh
+```
+
+The script pulls `main` with `--ff-only`, runs `alembic upgrade head`, installs
+the `amazon-ae-soak.service` unit, and restarts API/worker/beat/soak.
