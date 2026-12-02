@@ -158,6 +158,25 @@ def test_durable_run_is_queued_and_can_be_stopped(tmp_path: Path) -> None:
         assert row["status"] == "stopped"
 
 
+def test_pool_daily_cap_uses_unique_exit_caps() -> None:
+    from app.services.load_probe import LoadProbeManager
+
+    class FakeFetcher:
+        def exits_snapshot(self) -> list[dict]:
+            return [
+                {"key": "ip:1.1.1.1", "daily_cap": 150},
+                {"key": "ip:1.1.1.1", "daily_cap": 150},
+                {"key": "ip:2.2.2.2", "daily_cap": 200},
+            ]
+
+    manager = LoadProbeManager(
+        db=None,  # type: ignore[arg-type]
+        fetcher=FakeFetcher(),  # type: ignore[arg-type]
+        settings=_settings(Path("/tmp")),
+    )
+    assert manager._pool_daily_cap() == 350
+
+
 def test_system_metrics_endpoint_shape(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     app = create_app(settings=settings, fetcher=MockFetcher(FIXTURE))

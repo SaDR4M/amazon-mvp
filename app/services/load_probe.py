@@ -802,15 +802,21 @@ class LoadProbeManager:
 
     def _pool_daily_cap(self) -> int | None:
         try:
-            snapshot = self.fetcher.snapshot()
+            exits_snapshot = getattr(self.fetcher, "exits_snapshot", None)
+            snapshot = (
+                exits_snapshot()
+                if callable(exits_snapshot)
+                else self.fetcher.snapshot()
+            )
         except Exception:  # noqa: BLE001 - projection is best-effort
             return None
         seen: dict[str, int] = {}
         for item in snapshot:
-            key = item.get("exit_key") or item.get("key") or item.get("name")
+            key = item.get("key") or item.get("exit_key") or item.get("name")
             if not key or key in seen:
                 continue
-            seen[str(key)] = int(item.get("daily_cap") or 0)
+            cap = item.get("daily_cap") or item.get("daily_budget") or 0
+            seen[str(key)] = int(cap)
         total = sum(seen.values())
         return total or None
 
