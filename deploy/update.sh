@@ -27,5 +27,20 @@ sleep 2
 systemctl --no-pager --lines=0 status \
   amazon-ae-api amazon-ae-worker amazon-ae-beat amazon-ae-soak
 
-echo "==> health"
-curl -fsS http://127.0.0.1:8021/healthz >/dev/null && echo "API health OK"
+# The API performs exit-IP discovery during startup, so it can take a minute
+# before it starts accepting connections. Poll instead of checking once.
+echo "==> waiting for API health"
+healthy=0
+for _ in $(seq 1 60); do
+  if curl -fsS --max-time 3 http://127.0.0.1:8021/healthz >/dev/null 2>&1; then
+    healthy=1
+    break
+  fi
+  sleep 3
+done
+if [ "$healthy" -ne 1 ]; then
+  echo "API did not become healthy in time" >&2
+  journalctl -u amazon-ae-api -n 30 --no-pager -o cat >&2 || true
+  exit 1
+fi
+echo "API health OK"
