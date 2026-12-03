@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.converters import as_iso
@@ -15,6 +16,24 @@ from app.db.engine import Database
 from app.db.models import AuthToken, RevokedAccessToken, User
 
 _hasher = PasswordHasher()
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,49}$")
+
+
+def _normalize_username(value: str) -> str:
+    username = value.strip().lower()
+    if not USERNAME_RE.match(username):
+        raise ValueError(
+            "username must be 3-50 chars: lowercase letters, digits, dot, dash, underscore"
+        )
+    return username
+
+
+def _default_username(email: str) -> str:
+    local = email.split("@", 1)[0].lower()
+    cleaned = re.sub(r"[^a-z0-9_.-]", "", local)[:50]
+    if len(cleaned) < 3:
+        cleaned = f"user_{uuid.uuid4().hex[:8]}"
+    return cleaned
 
 
 def _now() -> datetime:
@@ -30,21 +49,32 @@ class AuthStore:
     async def create_user(
         self,
         *,
-        email: str,
+        username: str | None = None,
+        email: str | None = None,
         name: str,
         password: str,
         role: str = "user",
         daily_quota: int = 1000,
         active: bool = True,
+        allow_owner: bool = False,
     ) -> dict[str, Any]:
         user_id = "usr_" + uuid.uuid4().hex
-        email = email.strip().lower()
-        role = "admin" if role == "admin" else "user"
+        if role not in {"user", "admin", "owner"}:
+            raise ValueError(f"invalid role: {role}")
+        if role == "owner" and not allow_owner:
+            raise ValueError("owner accounts cannot be created from the API")
+        if not username:
+            if not email:
+                raise ValueError("username is required")
+            username = _default_username(email)
+        username = _normalize_username(username)
+        email = (email or f"{username}@local").strip().lower()
         password_hash = await asyncio.to_thread(_hasher.hash, password)
         async with self.db.session() as session:
             session.add(
                 User(
                     id=user_id,
+                    username=username,
                     email=email,
                     name=name.strip(),
                     password_hash=password_hash,
@@ -67,9 +97,19 @@ class AuthStore:
             user = await session.scalar(select(User).where(User.email == email.strip().lower()))
             return self._user_view(user) if user else None
 
-    async def get_user_with_hash(self, email: str) -> tuple[dict[str, Any], str] | None:
+    async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
         async with self.db.session() as session:
-            user = await session.scalar(select(User).where(User.email == email.strip().lower()))
+            user = await session.scalar(
+                select(User).where(User.username == username.strip().lower())
+            )
+            return self._user_view(user) if user else None
+
+    async def get_user_with_hash(self, identifier: str) -> tuple[dict[str, Any], str] | None:
+        value = identifier.strip().lower()
+        async with self.db.session() as session:
+            user = await session.scalar(
+                select(User).where(or_(User.username == value, User.email == value))
+            )
             if user is None:
                 return None
             return self._user_view(user), user.password_hash
@@ -81,15 +121,26 @@ class AuthStore:
             ).all()
             return [self._user_view(user) for user in users]
 
-    async def update_user(self, user_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-        allowed = {"name", "email", "role", "active", "daily_quota"}
+    async def update_user(
+        self,
+        user_id: str,
+        patch: dict[str, Any],
+        *,
+        allow_owner: bool = False,
+    ) -> dict[str, Any] | None:
+        allowed = {"name", "username", "email", "role", "active", "daily_quota"}
         values = {key: value for key, value in patch.items() if key in allowed}
         if not values:
             return await self.get_user(user_id)
         if "role" in values:
-            values["role"] = "admin" if values["role"] == "admin" else "user"
+            if values["role"] not in {"user", "admin", "owner"}:
+                raise ValueError(f"invalid role: {values['role']}")
+            if values["role"] == "owner" and not allow_owner:
+                raise ValueError("owner role cannot be assigned from the API")
         if "daily_quota" in values:
             values["daily_quota"] = max(1, int(values["daily_quota"]))
+        if "username" in values:
+            values["username"] = _normalize_username(str(values["username"]))
         if "email" in values:
             values["email"] = str(values["email"]).strip().lower()
         if "name" in values:
@@ -112,8 +163,8 @@ class AuthStore:
             )
             await session.commit()
 
-    async def verify_password(self, email: str, password: str) -> dict[str, Any] | None:
-        found = await self.get_user_with_hash(email)
+    async def verify_password(self, identifier: str, password: str) -> dict[str, Any] | None:
+        found = await self.get_user_with_hash(identifier)
         if found is None:
             return None
         user, password_hash = found
@@ -132,9 +183,18 @@ class AuthStore:
             )
             await session.commit()
 
+    async def promote_owner(self, email: str) -> dict[str, Any] | None:
+        user = await self.get_user_by_email(email)
+        if user is None:
+            return None
+        if user["role"] != "owner":
+            await self.update_user(user["id"], {"role": "owner"}, allow_owner=True)
+        return await self.get_user(user["id"])
+
     def _user_view(self, user: User) -> dict[str, Any]:
         return {
             "id": user.id,
+            "username": user.username,
             "email": user.email,
             "name": user.name,
             "role": user.role,

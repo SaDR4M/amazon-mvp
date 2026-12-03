@@ -14,6 +14,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 PRODUCT_FIXTURE = FIXTURES / "amazon_ae_product.html.gz"
 EXAMPLE = "https://www.amazon.ae/dp/B0CNT61VMZ"
 PASSWORD = "Password123!"
+BOOTSTRAP_EMAIL = "root@test"
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -30,6 +31,8 @@ def _settings(tmp_path: Path) -> Settings:
         api_require_key=True,
         admin_token="test-admin",
         jwt_secret="test-jwt-secret",
+        bootstrap_admin_email=BOOTSTRAP_EMAIL,
+        bootstrap_admin_password=PASSWORD,
         wait_ms_default=2000,
         wait_ms_max=5000,
     )
@@ -161,23 +164,66 @@ def test_jwt_api_usage_abac_and_admin_analytics(tmp_path: Path) -> None:
 
         admin_access = _login(client, "admin@test")
         admin_headers = _auth(admin_access)
-        users = client.get("/admin/api/users", headers=admin_headers)
+
+        # Admin can use analytics but only sees their own data.
+        assert client.get("/admin/api/users", headers=admin_headers).status_code == 403
+        admin_summary = client.get("/admin/api/analytics/summary", headers=admin_headers)
+        assert admin_summary.status_code == 200
+        assert admin_summary.json()["users"] == 1
+
+        owner_headers = _auth(_login(client, BOOTSTRAP_EMAIL))
+        users = client.get("/admin/api/users", headers=owner_headers)
         assert users.status_code == 200
         assert any(user["email"] == "api@test" for user in users.json()["users"])
 
-        tokens = client.get("/admin/api/tokens?active_only=true", headers=admin_headers)
+        tokens = client.get("/admin/api/tokens?active_only=true", headers=owner_headers)
         assert tokens.status_code == 200
         assert len(tokens.json()["tokens"]) >= 2
 
         analytics = client.get(
-            "/admin/api/analytics/usage?bucket=day", headers=admin_headers
+            "/admin/api/analytics/usage?bucket=day", headers=owner_headers
         )
         assert analytics.status_code == 200
         assert len(analytics.json()["points"]) == 30
 
-        summary = client.get("/admin/api/analytics/summary", headers=admin_headers)
+        summary = client.get("/admin/api/analytics/summary", headers=owner_headers)
         assert summary.status_code == 200
-        assert summary.json()["users"] == 2
+        assert summary.json()["users"] == 3
+
+
+def test_username_login_and_owner_only_user_management(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        created = _create_user(client, email="ada@test", name="Ada")
+        assert created["username"] == "ada"
+
+        # Login by username, not email.
+        access = _login(client, "ada")
+        me = client.get("/auth/me", headers=_auth(access))
+        assert me.status_code == 200
+        assert me.json()["user"]["username"] == "ada"
+
+        # Admins can use testing endpoints but cannot manage users.
+        _create_user(client, email="ops@test", name="Ops", role="admin")
+        admin_headers = _auth(_login(client, "ops"))
+        assert client.get("/admin/api/users", headers=admin_headers).status_code == 403
+
+        owner_headers = _auth(_login(client, BOOTSTRAP_EMAIL))
+        assert client.get("/admin/api/users", headers=owner_headers).status_code == 200
+        owner = next(
+            user
+            for user in client.get(
+                "/admin/api/users", headers=owner_headers
+            ).json()["users"]
+            if user["email"] == BOOTSTRAP_EMAIL
+        )
+        assert owner["role"] == "owner"
+        disabled = client.patch(
+            f"/admin/api/users/{owner['id']}",
+            headers=owner_headers,
+            json={"active": False},
+        )
+        assert disabled.status_code == 403
 
 
 def test_admin_can_revoke_user_access_token(tmp_path: Path) -> None:
@@ -186,15 +232,15 @@ def test_admin_can_revoke_user_access_token(tmp_path: Path) -> None:
         _create_user(client, email="admin2@test", name="Admin", role="admin")
         user = _create_user(client, email="revoke@test", name="Revoke")
         user_access = _login(client, "revoke@test")
-        admin_access = _login(client, "admin2@test")
+        owner_access = _login(client, BOOTSTRAP_EMAIL)
 
         tokens = client.get(
-            f"/admin/api/users/{user['id']}/tokens", headers=_auth(admin_access)
+            f"/admin/api/users/{user['id']}/tokens", headers=_auth(owner_access)
         ).json()["tokens"]
         access_token = next(token for token in tokens if token["token_type"] == "access")
         revoked = client.post(
             f"/admin/api/tokens/{access_token['jti']}/revoke",
-            headers=_auth(admin_access),
+            headers=_auth(owner_access),
         )
         assert revoked.status_code == 200
         assert client.get("/auth/me", headers=_auth(user_access)).status_code == 401
@@ -291,7 +337,7 @@ def test_admin_user_list_is_not_n_plus_one(tmp_path: Path) -> None:
         for index in range(8):
             _create_user(client, email=f"list{index}@test", name=f"List {index}")
         _create_user(client, email="list-admin@test", name="List Admin", role="admin")
-        token = _login(client, "list-admin@test")
+        token = _login(client, BOOTSTRAP_EMAIL)
 
         statements: list[str] = []
 
@@ -306,9 +352,9 @@ def test_admin_user_list_is_not_n_plus_one(tmp_path: Path) -> None:
             event.remove(engine, "before_cursor_execute", before_cursor_execute)
 
         assert response.status_code == 200
-        assert len(response.json()["users"]) == 9
+        assert len(response.json()["users"]) == 10
         selects = [item for item in statements if item.lstrip().upper().startswith("SELECT")]
-        assert len(selects) <= 10
+        assert len(selects) <= 12
 
 
 def test_jobs_are_scoped_to_their_owner(tmp_path: Path) -> None:

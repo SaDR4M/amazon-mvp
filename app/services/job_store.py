@@ -337,13 +337,12 @@ class JobStore:
             ).all()
             return [self._view(record, include_result=False) for record in records]
 
-    async def stats(self) -> dict[str, int]:
+    async def stats(self, owner_user_id: str | None = None) -> dict[str, int]:
         async with self.db.session() as session:
-            rows = (
-                await session.execute(
-                    select(JobRecord.status, func.count()).group_by(JobRecord.status)
-                )
-            ).all()
+            query = select(JobRecord.status, func.count()).group_by(JobRecord.status)
+            if owner_user_id:
+                query = query.where(JobRecord.owner_user_id == owner_user_id)
+            rows = (await session.execute(query)).all()
         return {status: int(count) for status, count in rows}
 
     async def _finish_attempt(

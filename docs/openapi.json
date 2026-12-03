@@ -1340,6 +1340,22 @@
               "default": 20,
               "title": "Limit"
             }
+          },
+          {
+            "name": "requested_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Requested By"
+            }
           }
         ],
         "responses": {
@@ -1912,6 +1928,22 @@
               "minimum": 1,
               "default": 50,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
             }
           }
         ],
@@ -3738,10 +3770,30 @@
       "LoginRequest": {
         "properties": {
           "email": {
-            "type": "string",
-            "maxLength": 200,
-            "minLength": 3,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Email"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
           },
           "password": {
             "type": "string",
@@ -3752,7 +3804,6 @@
         },
         "type": "object",
         "required": [
-          "email",
           "password"
         ],
         "title": "LoginRequest"
@@ -4265,10 +4316,30 @@
       },
       "UserCreate": {
         "properties": {
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
           "email": {
-            "type": "string",
-            "maxLength": 200,
-            "minLength": 3,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Email"
           },
           "name": {
@@ -4302,7 +4373,6 @@
         },
         "type": "object",
         "required": [
-          "email",
           "name",
           "password"
         ],
@@ -4310,6 +4380,19 @@
       },
       "UserUpdate": {
         "properties": {
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
           "email": {
             "anyOf": [
               {

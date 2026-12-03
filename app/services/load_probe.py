@@ -384,14 +384,19 @@ class LoadProbeStore:
         limit: int = 20,
         attempts_limit: int = 0,
         include_attempts: bool = False,
+        requested_by: str | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 100))
         async with self.db.session() as session:
+            query = select(LoadProbeRun)
+            if requested_by:
+                query = query.where(LoadProbeRun.requested_by == requested_by)
             rows = (
                 await session.scalars(
-                    select(LoadProbeRun)
-                    .order_by(LoadProbeRun.started_at.desc().nullslast(), LoadProbeRun.id.desc())
-                    .limit(limit)
+                    query.order_by(
+                        LoadProbeRun.started_at.desc().nullslast(),
+                        LoadProbeRun.id.desc(),
+                    ).limit(limit)
                 )
             ).all()
             attempts_by_run: dict[str, list[LoadProbeAttempt]] = {}
@@ -622,8 +627,10 @@ class LoadProbeManager:
         )
         return "stopped", await self.store.get_run(run_id, attempts_limit=0)
 
-    async def snapshot(self, limit: int = 20) -> dict[str, Any]:
-        runs = await self.store.snapshot(limit=limit)
+    async def snapshot(
+        self, limit: int = 20, requested_by: str | None = None
+    ) -> dict[str, Any]:
+        runs = await self.store.snapshot(limit=limit, requested_by=requested_by)
         active = None
         if self._task is not None and not self._task.done() and self._state is not None:
             active = self._state.run_id

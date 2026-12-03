@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-12-03 (owner + multi-user)
+
+### Added
+
+- Unique **usernames** for login (email remains an optional/legacy identifier).
+- `owner` role. The `BOOTSTRAP_ADMIN_EMAIL` account becomes the single owner on
+  startup; only the owner can create admins, manage users, or disable accounts.
+- Owner-only user management, proxies/exit IPs/overview, and API access.
+- Per-user scoping for analytics, history, jobs, and Block-lab runs; the owner
+  can filter those sections by user.
+- Owner dashboard filter ("My dashboard" vs a selected user).
+- Docs page in the console and backend doc rewrites (`/api-guide`, `/redoc`,
+  `/openapi.json`, `/architecture`).
+- Global product catalog is readable by every signed-in user; refresh remains
+  staff-only.
+
+### Changed
+
+- Removed the token/API-key management pages from the console. Login/session
+  tokens still work internally; future API-key management will be a separate
+  feature.
+- Branding is now **amazon-resolver** (sidebar, login, page title).
+- Owner-only users; admin pages for Block lab/API tester/System health remain.
+- Worker runtime starts lazily; exit discovery no longer blocks Celery fork
+  startup (fixes the SIGKILL crash loop).
+
+### Migration
+
+- `d4e5f6a7b8c9` adds `users.username`, backfills it, makes it unique, and
+  expands the role check to `owner|admin|user`.
+
 ## 2026-12-03 (marketplace probes)
 
 ### Added

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class LoadProbeStart(BaseModel):
@@ -223,8 +223,19 @@ class ApiKeyCreate(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: str = Field(min_length=3, max_length=200)
+    email: str | None = Field(default=None, min_length=3, max_length=200)
+    username: str | None = Field(default=None, min_length=3, max_length=64)
     password: str = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _identifier(self):
+        if not self.email and not self.username:
+            raise ValueError("email or username is required")
+        return self
+
+    @property
+    def identifier(self) -> str:
+        return self.username or self.email or ""
 
 
 class RefreshRequest(BaseModel):
@@ -232,7 +243,8 @@ class RefreshRequest(BaseModel):
 
 
 class UserCreate(BaseModel):
-    email: str = Field(min_length=3, max_length=200)
+    username: str | None = Field(default=None, min_length=3, max_length=64)
+    email: str | None = Field(default=None, min_length=3, max_length=200)
     name: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=8, max_length=200)
     role: str = "user"
@@ -241,6 +253,7 @@ class UserCreate(BaseModel):
 
 
 class UserUpdate(BaseModel):
+    username: str | None = Field(default=None, min_length=3, max_length=64)
     email: str | None = Field(default=None, min_length=3, max_length=200)
     name: str | None = Field(default=None, min_length=1, max_length=100)
     role: str | None = None

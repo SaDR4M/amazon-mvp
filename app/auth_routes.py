@@ -80,7 +80,7 @@ def _as_datetime(value: str | datetime | None) -> datetime:
 async def login(payload: LoginRequest, request: Request, response: Response):
     settings = _settings(request)
     store = _store(request)
-    user = await store.verify_password(payload.email, payload.password)
+    user = await store.verify_password(payload.identifier, payload.password)
     if user is None or not user["active"]:
         raise HTTPException(status_code=401, detail="Invalid email or password")
     pair = await issue_pair(
@@ -99,7 +99,7 @@ async def login(payload: LoginRequest, request: Request, response: Response):
 async def token_login(payload: LoginRequest, request: Request):
     settings = _settings(request)
     store = _store(request)
-    user = await store.verify_password(payload.email, payload.password)
+    user = await store.verify_password(payload.identifier, payload.password)
     if user is None or not user["active"]:
         raise HTTPException(status_code=401, detail="Invalid email or password")
     pair = await issue_pair(

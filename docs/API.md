@@ -22,11 +22,22 @@ that same page. It does not fetch every child variant.
 `/v1` requires authentication (`API_REQUIRE_KEY=true` by default). JWT access
 tokens are primary; legacy API keys remain while `LEGACY_API_KEYS_ENABLED=true`.
 
-Get a token pair with `POST /auth/token`, then send the **access token**:
+Get a token pair with `POST /auth/token` using the **username** (email is also
+accepted for legacy accounts), then send the **access token**:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"username":"ada","password":"..."}'
+```
 
 ```http
 Authorization: Bearer <access_token>
 ```
+
+Roles are `owner`, `admin`, and `user`. Only the owner can create users/admins
+or change account access. Admin analytics/history/jobs are scoped to the
+authenticated user; the owner can add `user_id` / `owner_user_id` filters.
 
 Do not send the `refresh_token` to `/v1`; it is only valid at
 `POST /auth/refresh`. Do not send a JWT in `X-API-Key`; that header is only for

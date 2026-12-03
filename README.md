@@ -572,14 +572,19 @@ Both policies are enforced in the backend, not just the UI.
 **RBAC (role-based access control)** decides which route families a principal
 may use:
 
-- `user` — `/auth/*` for their own session and `/v1/*` for product data and
-  their own usage/history. Cannot call `/admin/api/*`.
-- `admin` — everything a user can do, plus `/admin/api/users`,
-  `/admin/api/tokens`, and `/admin/api/analytics/*`.
+- `owner` — the single account named by `BOOTSTRAP_ADMIN_EMAIL`. Full access:
+  users, admins, proxies, exits, overview, products, testing tools, and
+  per-user filters. Only the owner can create users/admins or disable accounts.
+- `admin` — product lookup, global products, own dashboard/history/analytics,
+  Block lab, API tester, System health, and own jobs. Cannot manage users,
+  proxies, or create admins.
+- `user` — product lookup, global products, own dashboard/history/analytics,
+  and docs.
 
-The role is a signed JWT claim and is re-checked against the `users` table on
-every request, so changing a role or disabling an account takes effect
-immediately.
+Login is by **username** (email is optional/legacy and can also be used as the
+login identifier). The role is a signed JWT claim and is re-checked against the
+`users` table on every request, so changing a role or disabling an account takes
+effect immediately.
 
 **ABAC (attribute-based access control)** decides what a request may touch and
 how much it may consume:

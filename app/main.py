@@ -108,18 +108,27 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
         await quota.cleanup_expired()
         if settings.api_key:
             await api_store.ensure_client("legacy", "Legacy global API key", daily_quota=10**9)
-        if (
-            settings.bootstrap_admin_email
-            and settings.bootstrap_admin_password
-            and await auth_store.get_user_by_email(settings.bootstrap_admin_email) is None
-        ):
-            await auth_store.create_user(
-                email=settings.bootstrap_admin_email,
-                name="Admin",
-                password=settings.bootstrap_admin_password,
-                role="admin",
+        if settings.bootstrap_admin_email:
+            bootstrap_user = await auth_store.get_user_by_email(
+                settings.bootstrap_admin_email
             )
-            logger.warning("bootstrap admin created for %s", settings.bootstrap_admin_email)
+            if bootstrap_user is None and settings.bootstrap_admin_password:
+                await auth_store.create_user(
+                    email=settings.bootstrap_admin_email,
+                    name="Owner",
+                    password=settings.bootstrap_admin_password,
+                    role="owner",
+                    allow_owner=True,
+                )
+                logger.warning(
+                    "bootstrap owner created for %s", settings.bootstrap_admin_email
+                )
+            elif bootstrap_user is not None and bootstrap_user["role"] != "owner":
+                # The account named in .env is the owner of this installation.
+                await auth_store.promote_owner(settings.bootstrap_admin_email)
+                logger.warning(
+                    "promoted %s to owner", settings.bootstrap_admin_email
+                )
         config_store = ConfigStore(
             settings.egress_config_path,
             allow_remote_proxy=settings.allow_remote_proxy,

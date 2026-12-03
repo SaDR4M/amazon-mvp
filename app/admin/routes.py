@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials
 from sqlalchemy.exc import IntegrityError
 
-from app.auth_deps import credentials_token, http_bearer
+from app.auth_deps import credentials_token, http_bearer, require_access_user
 from app.egress_config import EgressConfig
 from app.jwt_service import TokenError, verify_access
 from app.errors import ConfigValidationError, NotImplementedFeatureError
@@ -53,7 +53,7 @@ async def require_admin(
                 detail=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
-        if user.get("role") != "admin":
+        if user.get("role") not in {"admin", "owner"}:
             raise HTTPException(status_code=403, detail="Admin role required")
         request.state.admin_user = user
         request.state.admin_payload = payload
@@ -68,6 +68,62 @@ async def require_admin(
         detail="Missing or invalid admin credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+async def require_owner(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(http_bearer),
+    x_admin_token: str | None = Security(admin_token_header),
+) -> None:
+    await require_admin(request, credentials, x_admin_token)
+    user = getattr(request.state, "admin_user", None)
+    if user is None:
+        # Legacy X-Admin-Token is trusted for CLI/owner operations.
+        return
+    if user.get("role") != "owner":
+        raise HTTPException(status_code=403, detail="Owner role required")
+
+
+async def require_reader(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(http_bearer),
+    x_admin_token: str | None = Security(admin_token_header),
+) -> None:
+    """Any signed-in user, or the legacy CLI admin token."""
+    expected = request.app.state.settings.admin_token
+    if expected and x_admin_token and secrets.compare_digest(x_admin_token, expected):
+        return
+    await require_access_user(request, credentials)
+
+
+def _staff_user(request: Request) -> dict | None:
+    return getattr(request.state, "admin_user", None) or getattr(
+        request.state, "user", None
+    )
+
+
+def _scoped_user_id(request: Request, requested: str | None) -> str | None:
+    """Owner (or legacy admin token) can filter; other staff see themselves."""
+    user = _staff_user(request)
+    if user is None or user.get("role") == "owner":
+        return requested
+    return user.get("id")
+
+
+def _assert_load_probe_access(request: Request, item: dict) -> None:
+    user = _staff_user(request)
+    if user is None or user.get("role") == "owner":
+        return
+    if item["run"].get("requested_by") != user.get("id"):
+        raise HTTPException(status_code=403, detail="This load test belongs to another user")
+
+
+def _assert_job_access(request: Request, job: dict) -> None:
+    user = _staff_user(request)
+    if user is None or user.get("role") == "owner":
+        return
+    if job.get("owner_user_id") != user.get("id"):
+        raise HTTPException(status_code=403, detail="This job belongs to another user")
 
 
 def _fetcher(request: Request):
@@ -94,7 +150,8 @@ def _token_expiry(token: dict) -> datetime:
         return datetime.now(timezone.utc)
 
 
-@router.get("/api/overview", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/overview", dependencies=[Depends(require_owner)])
 async def overview(request: Request):
     fetcher = _fetcher(request)
     usage = _usage(request)
@@ -111,12 +168,14 @@ async def overview(request: Request):
     }
 
 
-@router.get("/api/egresses", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/egresses", dependencies=[Depends(require_owner)])
 async def list_egresses(request: Request):
     return {"egresses": _fetcher(request).snapshot()}
 
 
-@router.post("/api/egresses", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/egresses", dependencies=[Depends(require_owner)])
 async def create_egress(payload: EgressCreate, request: Request):
     fetcher = _fetcher(request)
     if not hasattr(fetcher, "add_egress"):
@@ -140,7 +199,8 @@ async def create_egress(payload: EgressCreate, request: Request):
     return {"egress": snapshot, "test": test_result}
 
 
-@router.patch("/api/egresses/{name}", dependencies=[Depends(require_admin)])
+@router.patch(
+    "/api/egresses/{name}", dependencies=[Depends(require_owner)])
 async def update_egress(name: str, payload: EgressUpdate, request: Request):
     fetcher = _fetcher(request)
     if not hasattr(fetcher, "update_egress"):
@@ -155,7 +215,8 @@ async def update_egress(name: str, payload: EgressUpdate, request: Request):
     return {"egress": snapshot}
 
 
-@router.delete("/api/egresses/{name}", dependencies=[Depends(require_admin)])
+@router.delete(
+    "/api/egresses/{name}", dependencies=[Depends(require_owner)])
 async def delete_egress(name: str, request: Request):
     fetcher = _fetcher(request)
     if not hasattr(fetcher, "remove_egress"):
@@ -166,7 +227,7 @@ async def delete_egress(name: str, request: Request):
 
 @router.post(
     "/api/egresses/{name}/test",
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_owner)],
     response_model=EgressTestResult,
 )
 async def test_egress(name: str, request: Request):
@@ -176,7 +237,8 @@ async def test_egress(name: str, request: Request):
     return await fetcher.test_egress(name, request.app.state.settings.admin_test_url)
 
 
-@router.get("/api/usage", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/usage", dependencies=[Depends(require_owner)])
 async def usage_history(
     request: Request,
     days: int = Query(default=7, ge=1, le=365),
@@ -189,23 +251,27 @@ async def usage_history(
     }
 
 
-@router.get("/api/exits", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/exits", dependencies=[Depends(require_owner)])
 async def list_exits(request: Request):
     return {"exits": _fetcher(request).exits_snapshot()}
 
 
-@router.post("/api/exits/{key}/reset", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/exits/{key}/reset", dependencies=[Depends(require_owner)])
 async def reset_exit(key: str, request: Request):
     await _fetcher(request).reset_exit(key)
     return {"reset": key}
 
 
-@router.post("/api/discover", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/discover", dependencies=[Depends(require_owner)])
 async def discover_exits(request: Request):
     return await _fetcher(request).discover_exit_ips(force=True)
 
 
-@router.get("/api/block-probes", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/block-probes", dependencies=[Depends(require_admin)])
 async def block_probes(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
@@ -217,15 +283,21 @@ async def block_probes(
     }
 
 
-@router.get("/api/load-probes", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/load-probes", dependencies=[Depends(require_admin)])
 async def load_probes(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
+    requested_by: str | None = Query(default=None),
 ):
-    return await request.app.state.load_probes.snapshot(limit=limit)
+    return await request.app.state.load_probes.snapshot(
+        limit=limit,
+        requested_by=_scoped_user_id(request, requested_by),
+    )
 
 
-@router.post("/api/load-probes", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/load-probes", dependencies=[Depends(require_admin)])
 async def start_load_probe(payload: LoadProbeStart, request: Request):
     settings = request.app.state.settings
     if payload.requests_per_minute > settings.load_probe_max_rpm:
@@ -255,7 +327,8 @@ async def start_load_probe(payload: LoadProbeStart, request: Request):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.get("/api/load-probes/{run_id}", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/load-probes/{run_id}", dependencies=[Depends(require_admin)])
 async def load_probe_detail(
     run_id: str,
     request: Request,
@@ -266,11 +339,19 @@ async def load_probe_detail(
     )
     if item is None:
         raise HTTPException(status_code=404, detail="Load probe not found")
+    _assert_load_probe_access(request, item)
     return item
 
 
-@router.post("/api/load-probes/{run_id}/stop", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/load-probes/{run_id}/stop", dependencies=[Depends(require_admin)])
 async def stop_load_probe(run_id: str, request: Request):
+    existing = await request.app.state.load_probes.store.get_run(
+        run_id, attempts_limit=0
+    )
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Load probe not found")
+    _assert_load_probe_access(request, existing)
     outcome, result = await request.app.state.load_probes.stop(run_id)
     if outcome == "not_found":
         raise HTTPException(status_code=404, detail="Load probe not found")
@@ -279,17 +360,20 @@ async def stop_load_probe(run_id: str, request: Request):
     return {"outcome": outcome, **(result or {})}
 
 
-@router.get("/api/system/metrics", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/system/metrics", dependencies=[Depends(require_admin)])
 async def system_metrics(request: Request):
     return await request.app.state.system_metrics.collect()
 
 
-@router.get("/api/clients", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/clients", dependencies=[Depends(require_owner)])
 async def list_clients(request: Request):
     return {"clients": await _api_store(request).list_clients()}
 
 
-@router.post("/api/clients", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/clients", dependencies=[Depends(require_owner)])
 async def create_client(payload: ApiClientCreate, request: Request):
     return await _api_store(request).create_client(
         name=payload.name,
@@ -299,7 +383,8 @@ async def create_client(payload: ApiClientCreate, request: Request):
     )
 
 
-@router.patch("/api/clients/{client_id}", dependencies=[Depends(require_admin)])
+@router.patch(
+    "/api/clients/{client_id}", dependencies=[Depends(require_owner)])
 async def update_client(client_id: str, payload: ApiClientUpdate, request: Request):
     patch = payload.model_dump(exclude_unset=True)
     if not patch:
@@ -310,7 +395,8 @@ async def update_client(client_id: str, payload: ApiClientUpdate, request: Reque
     return updated
 
 
-@router.get("/api/clients/{client_id}/keys", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/clients/{client_id}/keys", dependencies=[Depends(require_owner)])
 async def list_client_keys(client_id: str, request: Request):
     store = _api_store(request)
     if await store.get_client(client_id) is None:
@@ -318,7 +404,8 @@ async def list_client_keys(client_id: str, request: Request):
     return {"keys": await store.list_keys(client_id)}
 
 
-@router.post("/api/clients/{client_id}/keys", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/clients/{client_id}/keys", dependencies=[Depends(require_owner)])
 async def create_client_key(client_id: str, payload: ApiKeyCreate, request: Request):
     try:
         return await _api_store(request).create_key(client_id, payload.label)
@@ -326,14 +413,16 @@ async def create_client_key(client_id: str, payload: ApiKeyCreate, request: Requ
         raise HTTPException(status_code=404, detail="API client not found") from exc
 
 
-@router.post("/api/keys/{key_id}/revoke", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/keys/{key_id}/revoke", dependencies=[Depends(require_owner)])
 async def revoke_client_key(key_id: str, request: Request):
     if not await _api_store(request).revoke_key(key_id):
         raise HTTPException(status_code=404, detail="Key not found or already revoked")
     return {"revoked": key_id}
 
 
-@router.get("/api/clients/{client_id}/usage", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/clients/{client_id}/usage", dependencies=[Depends(require_owner)])
 async def client_usage(
     client_id: str,
     request: Request,
@@ -349,19 +438,26 @@ async def client_usage(
     }
 
 
-@router.get("/api/activity", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/activity", dependencies=[Depends(require_owner)])
 async def api_activity(
     request: Request,
     limit: int = Query(default=50, ge=1, le=500),
+    user_id: str | None = Query(default=None),
 ):
     store = _api_store(request)
     return {
         "summary": await store.admin_summary(7),
-        "events": await store.recent_events(None, limit),
+        "events": (
+            await store.recent_events_user(user_id, limit)
+            if user_id
+            else await store.recent_events(None, limit)
+        ),
     }
 
 
-@router.get("/api/api-overview", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/api-overview", dependencies=[Depends(require_owner)])
 async def api_overview(request: Request):
     store = _api_store(request)
     return {
@@ -374,7 +470,8 @@ async def api_overview(request: Request):
 # ---------- JWT users and tokens ----------
 
 
-@router.get("/api/users", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/users", dependencies=[Depends(require_owner)])
 async def list_users(request: Request):
     auth = _auth_store(request)
     api = _api_store(request)
@@ -399,10 +496,16 @@ async def list_users(request: Request):
     return {"users": result}
 
 
-@router.post("/api/users", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/users", dependencies=[Depends(require_owner)])
 async def create_user(payload: UserCreate, request: Request):
+    if payload.role not in {"user", "admin"}:
+        raise HTTPException(status_code=422, detail="role must be user or admin")
+    if not payload.username and not payload.email:
+        raise HTTPException(status_code=422, detail="username or email is required")
     try:
         user = await _auth_store(request).create_user(
+            username=payload.username,
             email=payload.email,
             name=payload.name,
             password=payload.password,
@@ -410,26 +513,48 @@ async def create_user(payload: UserCreate, request: Request):
             daily_quota=payload.daily_quota,
             active=payload.active,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except IntegrityError as exc:
-        raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
+        raise HTTPException(
+            status_code=409, detail="A user with this username or email already exists"
+        ) from exc
     return user
 
 
-@router.patch("/api/users/{user_id}", dependencies=[Depends(require_admin)])
+@router.patch(
+    "/api/users/{user_id}", dependencies=[Depends(require_owner)])
 async def update_user(user_id: str, payload: UserUpdate, request: Request):
+    auth = _auth_store(request)
+    existing = await auth.get_user(user_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="User not found")
     patch = payload.model_dump(exclude_unset=True)
     if not patch:
         raise HTTPException(status_code=422, detail="No fields to update")
+    if patch.get("role") == "owner":
+        raise HTTPException(status_code=403, detail="Owner role cannot be assigned")
+    if existing["role"] == "owner" and (
+        patch.get("role", "owner") != "owner" or patch.get("active") is False
+    ):
+        raise HTTPException(
+            status_code=403, detail="The owner account cannot be demoted or disabled"
+        )
     try:
-        updated = await _auth_store(request).update_user(user_id, patch)
+        updated = await auth.update_user(user_id, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except IntegrityError as exc:
-        raise HTTPException(status_code=409, detail="A user with this email already exists") from exc
+        raise HTTPException(
+            status_code=409, detail="A user with this username or email already exists"
+        ) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found")
     return updated
 
 
-@router.post("/api/users/{user_id}/password", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/users/{user_id}/password", dependencies=[Depends(require_owner)])
 async def set_user_password(user_id: str, payload: PasswordUpdate, request: Request):
     if await _auth_store(request).get_user(user_id) is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -438,7 +563,8 @@ async def set_user_password(user_id: str, payload: PasswordUpdate, request: Requ
     return {"updated": user_id, "sessions_revoked": True}
 
 
-@router.get("/api/users/{user_id}/tokens", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/users/{user_id}/tokens", dependencies=[Depends(require_owner)])
 async def user_tokens(user_id: str, request: Request):
     auth = _auth_store(request)
     if await auth.get_user(user_id) is None:
@@ -446,7 +572,8 @@ async def user_tokens(user_id: str, request: Request):
     return {"tokens": await auth.list_tokens(user_id)}
 
 
-@router.get("/api/tokens", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/tokens", dependencies=[Depends(require_owner)])
 async def all_tokens(
     request: Request,
     user_id: str | None = Query(default=None),
@@ -455,7 +582,8 @@ async def all_tokens(
     return {"tokens": await _auth_store(request).list_tokens(user_id, active_only=active_only)}
 
 
-@router.post("/api/tokens/{jti}/revoke", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/tokens/{jti}/revoke", dependencies=[Depends(require_owner)])
 async def revoke_token(jti: str, request: Request):
     auth = _auth_store(request)
     token = await auth.get_token(jti)
@@ -467,7 +595,8 @@ async def revoke_token(jti: str, request: Request):
     return {"revoked": jti}
 
 
-@router.post("/api/users/{user_id}/tokens/revoke-all", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/users/{user_id}/tokens/revoke-all", dependencies=[Depends(require_owner)])
 async def revoke_user_tokens(user_id: str, request: Request):
     auth = _auth_store(request)
     if await auth.get_user(user_id) is None:
@@ -481,19 +610,36 @@ async def revoke_user_tokens(user_id: str, request: Request):
     return {"revoked": count, "user_id": user_id}
 
 
-@router.get("/api/analytics/usage", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/analytics/usage", dependencies=[Depends(require_reader)])
 async def analytics_usage(
     request: Request,
     bucket: str = Query(default="hour", pattern="^(hour|day|month)$"),
     user_id: str | None = Query(default=None),
 ):
-    return await _api_store(request).usage_series(bucket=bucket, user_id=user_id)
+    return await _api_store(request).usage_series(
+        bucket=bucket, user_id=_scoped_user_id(request, user_id)
+    )
 
 
-@router.get("/api/analytics/summary", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/analytics/summary", dependencies=[Depends(require_reader)])
 async def analytics_summary(request: Request):
     auth = _auth_store(request)
     api = _api_store(request)
+    scoped = _scoped_user_id(request, None)
+    if scoped:
+        usage_today = await api.usage_summaries_users([scoped], 1)
+        usage_7d = await api.usage_summaries_users([scoped], 7)
+        return {
+            "users": 1,
+            "active_users": 1,
+            "active_tokens": 0,
+            "active_access_tokens": 0,
+            "active_refresh_tokens": 0,
+            "usage_today": usage_today.get(scoped, {}),
+            "usage_7d": usage_7d.get(scoped, {}),
+        }
     users = await auth.list_users()
     tokens = await auth.list_tokens(active_only=True)
     return {
@@ -518,12 +664,18 @@ def _quota(request: Request):
     return request.app.state.quota
 
 
-@router.get("/api/jobs/stats", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/jobs/stats", dependencies=[Depends(require_admin)])
 async def job_stats(request: Request):
-    return {"stats": await _job_store(request).stats()}
+    return {
+        "stats": await _job_store(request).stats(
+            owner_user_id=_scoped_user_id(request, None)
+        )
+    }
 
 
-@router.get("/api/jobs", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/jobs", dependencies=[Depends(require_admin)])
 async def list_jobs(
     request: Request,
     status: str | None = Query(default=None),
@@ -535,7 +687,7 @@ async def list_jobs(
 ):
     return await _job_store(request).list_jobs(
         status=status,
-        owner_user_id=owner_user_id,
+        owner_user_id=_scoped_user_id(request, owner_user_id),
         owner_client_id=owner_client_id,
         marketplace=marketplace,
         limit=limit,
@@ -543,25 +695,30 @@ async def list_jobs(
     )
 
 
-@router.post("/api/jobs/sweep", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/jobs/sweep", dependencies=[Depends(require_admin)])
 async def sweep_jobs(request: Request):
     return await request.app.state.jobs.sweep()
 
 
-@router.get("/api/jobs/{job_id}", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/jobs/{job_id}", dependencies=[Depends(require_admin)])
 async def job_detail(job_id: str, request: Request):
     job = await _job_store(request).get_with_attempts(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
+    _assert_job_access(request, job)
     return job
 
 
-@router.post("/api/jobs/{job_id}/retry", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/jobs/{job_id}/retry", dependencies=[Depends(require_admin)])
 async def retry_job(job_id: str, request: Request):
     store = _job_store(request)
     job = await store.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
+    _assert_job_access(request, job)
     if job["status"] in {"running", "succeeded"}:
         raise HTTPException(status_code=409, detail=f"Job is {job['status']}")
 
@@ -602,12 +759,14 @@ async def retry_job(job_id: str, request: Request):
     return await store.get(job_id)
 
 
-@router.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_admin)])
+@router.post(
+    "/api/jobs/{job_id}/cancel", dependencies=[Depends(require_admin)])
 async def cancel_job(job_id: str, request: Request):
     store = _job_store(request)
     job = await store.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
+    _assert_job_access(request, job)
     if not await store.cancel(job_id):
         raise HTTPException(status_code=409, detail=f"Job is {job['status']}")
     if job.get("quota_reserved"):
@@ -622,7 +781,8 @@ def _cache(request: Request):
     return request.app.state.cache
 
 
-@router.get("/api/products", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/products", dependencies=[Depends(require_reader)])
 async def list_products(
     request: Request,
     q: str | None = Query(default=None, max_length=200),
@@ -641,7 +801,8 @@ async def list_products(
     )
 
 
-@router.get("/api/products/{marketplace}/{asin}", dependencies=[Depends(require_admin)])
+@router.get(
+    "/api/products/{marketplace}/{asin}", dependencies=[Depends(require_reader)])
 async def product_detail(marketplace: str, asin: str, request: Request):
     record = await _cache(request).get_record(
         asin, marketplace, request.app.state.settings.cache_ttl_seconds
