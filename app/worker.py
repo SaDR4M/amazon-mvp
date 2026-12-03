@@ -86,10 +86,13 @@ class WorkerRuntime:
         )
         self.fetcher = CurlFetcher(settings, config_store=config_store, usage=self.usage)
         await self.fetcher.initialize()
-        # Exit-IP discovery is performed by the API at startup and persisted in
-        # the shared exit state. Do not block the worker (or a Celery fork)
-        # here: discovery can take tens of seconds and used to trigger fork
-        # startup timeouts.
+        # This runs lazily on the first task, after the Celery fork has already
+        # signalled readiness, so discovery can take its time without the parent
+        # killing the child.
+        try:
+            await asyncio.wait_for(self.fetcher.discover_exit_ips(), timeout=120)
+        except Exception:  # noqa: BLE001 - keep the worker alive with port-based exits
+            logger.exception("worker exit discovery failed")
         self.service = ProductService(
             self.fetcher, self.cache, Stats(), settings
         )
