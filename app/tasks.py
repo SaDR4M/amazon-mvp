@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from celery.signals import worker_process_init, worker_process_shutdown
+from celery.signals import worker_process_shutdown
 from celery.exceptions import MaxRetriesExceededError
 
 from app.celery_app import celery_app, settings
@@ -10,9 +10,9 @@ from app.services.job_executor import JobRetry
 from app.worker import runtime
 
 
-@worker_process_init.connect
-def init_worker_process(**_kwargs) -> None:
-    runtime.start()
+# The runtime is initialized lazily on the first task. Doing work in
+# worker_process_init blocks Celery's fork "UP" handshake (exit-IP discovery
+# can take many seconds), so the parent kills the child with SIGKILL.
 
 
 @worker_process_shutdown.connect
