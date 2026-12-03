@@ -576,8 +576,8 @@ may use:
   users, admins, proxies, exits, overview, products, testing tools, and
   per-user filters. Only the owner can create users/admins or disable accounts.
 - `admin` — product lookup, global products, own dashboard/history/analytics,
-  Block lab, API tester, System health, and own jobs. Cannot manage users,
-  proxies, or create admins.
+  proxies, exit IPs, proxy usage, Block lab, API tester, System health, and own
+  jobs. Cannot manage users, see Overview, or create admins.
 - `user` — product lookup, global products, own dashboard/history/analytics,
   and docs.
 

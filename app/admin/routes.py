@@ -169,13 +169,13 @@ async def overview(request: Request):
 
 
 @router.get(
-    "/api/egresses", dependencies=[Depends(require_owner)])
+    "/api/egresses", dependencies=[Depends(require_admin)])
 async def list_egresses(request: Request):
     return {"egresses": _fetcher(request).snapshot()}
 
 
 @router.post(
-    "/api/egresses", dependencies=[Depends(require_owner)])
+    "/api/egresses", dependencies=[Depends(require_admin)])
 async def create_egress(payload: EgressCreate, request: Request):
     fetcher = _fetcher(request)
     if not hasattr(fetcher, "add_egress"):
@@ -200,7 +200,7 @@ async def create_egress(payload: EgressCreate, request: Request):
 
 
 @router.patch(
-    "/api/egresses/{name}", dependencies=[Depends(require_owner)])
+    "/api/egresses/{name}", dependencies=[Depends(require_admin)])
 async def update_egress(name: str, payload: EgressUpdate, request: Request):
     fetcher = _fetcher(request)
     if not hasattr(fetcher, "update_egress"):
@@ -216,7 +216,7 @@ async def update_egress(name: str, payload: EgressUpdate, request: Request):
 
 
 @router.delete(
-    "/api/egresses/{name}", dependencies=[Depends(require_owner)])
+    "/api/egresses/{name}", dependencies=[Depends(require_admin)])
 async def delete_egress(name: str, request: Request):
     fetcher = _fetcher(request)
     if not hasattr(fetcher, "remove_egress"):
@@ -227,7 +227,7 @@ async def delete_egress(name: str, request: Request):
 
 @router.post(
     "/api/egresses/{name}/test",
-    dependencies=[Depends(require_owner)],
+    dependencies=[Depends(require_admin)],
     response_model=EgressTestResult,
 )
 async def test_egress(name: str, request: Request):
@@ -238,7 +238,7 @@ async def test_egress(name: str, request: Request):
 
 
 @router.get(
-    "/api/usage", dependencies=[Depends(require_owner)])
+    "/api/usage", dependencies=[Depends(require_admin)])
 async def usage_history(
     request: Request,
     days: int = Query(default=7, ge=1, le=365),
@@ -252,20 +252,20 @@ async def usage_history(
 
 
 @router.get(
-    "/api/exits", dependencies=[Depends(require_owner)])
+    "/api/exits", dependencies=[Depends(require_admin)])
 async def list_exits(request: Request):
     return {"exits": _fetcher(request).exits_snapshot()}
 
 
 @router.post(
-    "/api/exits/{key}/reset", dependencies=[Depends(require_owner)])
+    "/api/exits/{key}/reset", dependencies=[Depends(require_admin)])
 async def reset_exit(key: str, request: Request):
     await _fetcher(request).reset_exit(key)
     return {"reset": key}
 
 
 @router.post(
-    "/api/discover", dependencies=[Depends(require_owner)])
+    "/api/discover", dependencies=[Depends(require_admin)])
 async def discover_exits(request: Request):
     return await _fetcher(request).discover_exit_ips(force=True)
 
