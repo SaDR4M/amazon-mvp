@@ -117,8 +117,6 @@ def test_healthz(client) -> None:
     assert body["cache_entries"] == 0
 
 
-def test_architecture_page(client) -> None:
-    response = client.get("/architecture")
-    assert response.status_code == 200
-    assert "System architecture" in response.text
-    assert "Exit IPs and blocking" in response.text
+def test_private_api_docs_are_not_exposed(client) -> None:
+    for path in ("/architecture", "/docs", "/redoc", "/openapi.json", "/api-guide"):
+        assert client.get(path).status_code == 404, path

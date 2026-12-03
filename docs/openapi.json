@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Amazon.ae Product Resolver",
-    "description": "Self-hosted, API-only Amazon.ae resolver.\n\n`POST /v1/products/resolve` fetches **one** Amazon.ae product page and returns the selected variant's price/title/rating/images plus the variant option labels, ASINs and swatch images from that same page. No child pages are fetched for unselected variants.\n\nInteractive docs: `/docs` (Swagger UI) and `/redoc` (ReDoc). Machine-readable schema: `/openapi.json`. Offline copy: `docs/openapi.json`. Human guide: `docs/API.md`.",
+    "description": "Self-hosted Amazon product resolver. The OpenAPI schema and interactive docs are disabled on the public service; internal documentation is available in the authenticated console.",
     "version": "0.1.0"
   },
   "servers": [

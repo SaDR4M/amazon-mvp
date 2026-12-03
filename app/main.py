@@ -6,12 +6,11 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 
 from app.admin.config_store import ConfigStore
 from app.admin.routes import router as admin_router
@@ -193,15 +192,13 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
 
         version="0.1.0",
         description=(
-            "Self-hosted, API-only Amazon.ae resolver.\n\n"
-            "`POST /v1/products/resolve` fetches **one** Amazon.ae product page and "
-            "returns the selected variant's price/title/rating/images plus the "
-            "variant option labels, ASINs and swatch images from that same page. "
-            "No child pages are fetched for unselected variants.\n\n"
-            "Interactive docs: `/docs` (Swagger UI) and `/redoc` (ReDoc). "
-            "Machine-readable schema: `/openapi.json`. "
-            "Offline copy: `docs/openapi.json`. Human guide: `docs/API.md`."
+            "Self-hosted Amazon product resolver. The OpenAPI schema and "
+            "interactive docs are disabled on the public service; internal "
+            "documentation is available in the authenticated console."
         ),
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
         openapi_tags=[
             {
                 "name": "products",
@@ -373,39 +370,13 @@ def create_app(settings: Settings | None = None, fetcher: Fetcher | None = None)
     @app.get("/", tags=["system"], summary="Service info")
     async def index():
         return {
-            "name": "amazon-ae-mvp",
+            "name": "amazon-resolver",
             "version": "0.1.0",
-            "docs": "/docs",
-            "redoc": "/redoc",
-            "openapi": "/openapi.json",
-            "architecture": "/architecture",
             "admin_ui": settings.admin_ui_url,
             "admin_api": "/admin/api/overview",
-            "public_api_docs": "/public-api-guide",
             "health": "/healthz",
             "description": "One page fetch: selected variant + variant option labels/swatches.",
         }
-
-    @app.get("/architecture", include_in_schema=False)
-    async def architecture_page():
-        path = Path(__file__).resolve().parents[1] / "docs" / "architecture.html"
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="Architecture page not found")
-        return FileResponse(path, media_type="text/html")
-
-    @app.get("/api-guide", include_in_schema=False)
-    async def api_guide():
-        path = Path(__file__).resolve().parents[1] / "docs" / "API.md"
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="API guide not found")
-        return FileResponse(path, media_type="text/markdown")
-
-    @app.get("/public-api-guide", include_in_schema=False)
-    async def public_api_guide():
-        path = Path(__file__).resolve().parents[1] / "docs" / "PUBLIC_API.md"
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="Public API guide not found")
-        return FileResponse(path, media_type="text/markdown")
 
     @app.get("/healthz", tags=["system"], response_model=HealthResponse, summary="Health and runtime stats")
     async def healthz(request: Request):
