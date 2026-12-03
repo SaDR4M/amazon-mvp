@@ -82,10 +82,13 @@ systemctl start amazon-ae-soak
 ```
 
 A test is started from **Block lab → Load test · custom duration**: set
-requests/minute (1–30), duration (1–48 h), and choose **Durable**. Example:
-5/min × 24 h = 7,200 fetches, inside a ~60-exit pool cap of ~9,000/day. Stop it
-from the UI; the runner finishes the current in-flight requests and marks the
-run `stopped`.
+requests/minute (1–30), duration (1–48 h), choose a marketplace
+(`Amazon.ae`, `Amazon.com`, or `Mixed`), and choose **Durable**. Product pools
+come from `BLOCK_PROBE_URLS_AE` (fallback: `BLOCK_PROBE_URLS`) and
+`BLOCK_PROBE_URLS_COM`; no code change is needed to edit them, just update
+`.env` and restart `amazon-ae-api` and `amazon-ae-soak`. Example: 5/min × 24 h
+= 7,200 fetches, inside a ~60-exit pool cap of ~9,000/day. Stop it from the UI;
+the runner finishes the current in-flight requests and marks the run `stopped`.
 
 Apply the schema before the first start:
 

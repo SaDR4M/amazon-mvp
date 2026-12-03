@@ -3717,6 +3717,16 @@
             ],
             "title": "Runner",
             "default": "api"
+          },
+          "marketplace": {
+            "type": "string",
+            "enum": [
+              "ae",
+              "com",
+              "mixed"
+            ],
+            "title": "Marketplace",
+            "default": "ae"
           }
         },
         "type": "object",

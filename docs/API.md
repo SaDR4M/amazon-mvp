@@ -543,24 +543,33 @@ curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"kind":"latency"}'
 
-# Durable 24-hour load test at 5 requests/minute
+# Durable 24-hour Amazon.ae load test at 5 requests/minute
 curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"kind":"throughput","runner":"durable","requests_per_minute":5,"duration_seconds":86400}'
+  -d '{"kind":"throughput","runner":"durable","marketplace":"ae","requests_per_minute":5,"duration_seconds":86400}'
+
+# Amazon.com, or "mixed" to alternate AE/COM
+curl -s -X POST http://127.0.0.1:8000/admin/api/load-probes \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind":"throughput","runner":"durable","marketplace":"com","requests_per_minute":5,"duration_seconds":86400}'
 ```
 
-`POST` accepts `runner: "api" | "durable"` and `duration_seconds` (1…172800).
-Durable runs are queued and claimed by the `amazon-ae-soak` service; the API
-returns immediately with `status: "queued"`. `stop` accepts a run owned by the
-API process or a durable run (it sets `stop_requested`); it returns 409 when the
-run already finished and 404 only when the ID does not exist.
+`POST` accepts `runner: "api" | "durable"`, `duration_seconds` (1…172800), and
+`marketplace: "ae" | "com" | "mixed"`. Pools come from `BLOCK_PROBE_URLS_AE`
+(falling back to `BLOCK_PROBE_URLS`) and `BLOCK_PROBE_URLS_COM`. Durable runs
+are queued and claimed by the `amazon-ae-soak` service; the API returns
+immediately with `status: "queued"`. `stop` accepts a run owned by the API
+process or a durable run (it sets `stop_requested`); it returns 409 when the run
+already finished and 404 only when the ID does not exist.
 
 `GET /admin/api/load-probes` returns run summaries only (no attempts) so a long
 run does not make the list slow. Use `GET /admin/api/load-probes/{run_id}` for
-the latest attempts. A run has `status`, `runner`, `stop_requested`,
-`total_requests`, `successes`, `blocks`, `errors`, `avg_latency_ms`,
-`p50_latency_ms`, `p95_latency_ms`, and, for throughput tests,
-`projected_daily` plus `pool_daily_cap`.
+the latest attempts. A run has `status`, `runner`, `marketplace`,
+`product_count`, `stop_requested`, `total_requests`, `successes`, `blocks`,
+`errors`, `avg_latency_ms`, `p50_latency_ms`, `p95_latency_ms`, per-marketplace
+counters in `by_marketplace` (`ae` and/or `com`), and, for throughput tests,
+`projected_daily` plus `pool_daily_cap`. The list response also includes
+`product_pools` (`{"ae": 8, "com": 10}`).
 
 `GET /admin/api/system/metrics` returns host CPU/memory and per-service CPU and
 memory for the five systemd units (`amazon-ae-api`, `-worker`, `-beat`,

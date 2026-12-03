@@ -49,7 +49,8 @@ from app.errors import (
 from app.fetchers.curl import CurlFetcher
 from app.parser.amazon import parse_product
 from app.parser.url import parse_amazon_url
-from app.services.load_probe import LoadProbeStore
+from app.probe_pools import pool_for
+from app.services.load_probe import LoadProbeStore, empty_marketplace_stats
 from app.services.usage import UsageStore
 
 logger = logging.getLogger("soak")
@@ -93,9 +94,9 @@ class SoakRunner:
         self.db = db
         self.fetcher = fetcher
         self.store = LoadProbeStore(db)
-        self.urls = [u.strip() for u in settings.block_probe_urls.split(",") if u.strip()]
-        if not self.urls:
-            raise SystemExit("Set BLOCK_PROBE_URLS in .env")
+        self.urls: list[str] = []
+        self.marketplace = "ae"
+        self.by_marketplace: dict[str, dict[str, int]] = {}
         self.state_dir = _state_dir(settings)
         self.state_file = self.state_dir / "state.json"
         self.latest_file = self.state_dir / "latest.json"
@@ -115,6 +116,7 @@ class SoakRunner:
         self.run_id = f"soak_{uuid.uuid4().hex[:16]}"
         self.seq = 0
         self.counts = {"success": 0, "blocked": 0, "errors": 0, "not_found": 0}
+        self.by_marketplace = {}
         self.latencies = []
         self.last_error = None
         self.started_epoch = time.time()
@@ -135,6 +137,8 @@ class SoakRunner:
         self.run_id = state["run_id"]
         self.seq = int(state.get("seq", 0))
         self.counts = {"success": 0, "blocked": 0, "errors": 0, "not_found": 0, **state.get("counts", {})}
+        self.marketplace = state.get("marketplace") or "ae"
+        self.by_marketplace = state.get("by_marketplace") or {}
         self.latencies = [int(v) for v in state.get("latencies", [])][-20000:]
         self.last_error = state.get("last_error")
         self.started_epoch = float(state.get("started_epoch", time.time()))
@@ -149,6 +153,8 @@ class SoakRunner:
                 "run_id": self.run_id,
                 "seq": self.seq,
                 "counts": self.counts,
+                "marketplace": self.marketplace,
+                "by_marketplace": self.by_marketplace,
                 "latencies": self.latencies[-20000:],
                 "last_error": self.last_error,
                 "started_epoch": self.started_epoch,
@@ -166,6 +172,8 @@ class SoakRunner:
                 "seq": self.seq,
                 "total": total,
                 **self.counts,
+                "marketplace": self.marketplace,
+                "by_marketplace": self.by_marketplace,
                 "success_rate": round(rate, 2),
                 "last_error": self.last_error,
                 "started_epoch": self.started_epoch,
@@ -208,10 +216,20 @@ class SoakRunner:
             latency_ms = int((time.perf_counter() - started) * 1000)
 
             self.counts[classification] = self.counts.get(classification, 0) + 1
+            marketplace = parsed.marketplace if parsed is not None else "unknown"
+            bucket = self.by_marketplace.setdefault(
+                marketplace, empty_marketplace_stats()
+            )
+            bucket["total"] += 1
             if classification == "success":
                 self.latencies.append(latency_ms)
+                bucket["successes"] += 1
             elif reason:
                 self.last_error = reason
+                key = "not_found" if classification == "not_found" else classification
+                if classification == "errors":
+                    key = "errors"
+                bucket[key] += 1
 
             await self.store.record_attempt(
                 run_id=self.run_id,
@@ -222,6 +240,7 @@ class SoakRunner:
                 latency_ms=latency_ms,
                 classification=classification,
                 reason=reason,
+                marketplace=marketplace,
             )
             if self.jsonl_file is not None:
                 line = {
@@ -250,6 +269,7 @@ class SoakRunner:
             errors=self.counts.get("errors", 0),
             not_found=self.counts.get("not_found", 0),
             last_error=self.last_error,
+            by_marketplace=self.by_marketplace,
             **stats,
         )
 
@@ -275,6 +295,10 @@ class SoakRunner:
     async def _load_run_state(self, view: dict[str, Any]) -> None:
         run = view["run"]
         self.run_id = run["id"]
+        stored_marketplace, stored_urls = await self.store.get_run_pool(self.run_id)
+        self.marketplace = stored_marketplace or run.get("marketplace") or "ae"
+        self.urls = stored_urls or pool_for(self.settings, self.marketplace)
+        self.by_marketplace = dict(run.get("by_marketplace") or {})
         self.counts = {
             "success": int(run.get("successes") or 0),
             "blocked": int(run.get("blocks") or 0),
@@ -374,6 +398,7 @@ class SoakRunner:
                 projected_daily=None,
                 pool_daily_cap=None,
                 last_error="stopped by admin",
+                by_marketplace=self.by_marketplace,
                 **stats,
             )
             self._save_state("stopped")
@@ -398,6 +423,7 @@ class SoakRunner:
             projected_daily=None,
             pool_daily_cap=None,
             last_error=self.last_error,
+            by_marketplace=self.by_marketplace,
             **stats,
         )
         self._save_state("completed")
@@ -439,7 +465,17 @@ class SoakRunner:
         return 0
 
     # ----- entrypoints -----
-    async def run(self, *, hours: float, rpm: int, concurrency: int, once: bool) -> int:
+    async def run(
+        self,
+        *,
+        hours: float,
+        rpm: int,
+        concurrency: int,
+        once: bool,
+        marketplace: str = "ae",
+    ) -> int:
+        self.marketplace = marketplace
+        self.urls = pool_for(self.settings, marketplace)
         await self.fetcher.initialize()
         logger.info("discovering exits before soak...")
         discovery = await self.fetcher.discover_exit_ips(force=True)
@@ -454,6 +490,9 @@ class SoakRunner:
                 requests_per_minute=rpm,
                 in_flight=concurrency,
                 runner="durable",
+                marketplace=self.marketplace,
+                urls=self.urls,
+                by_marketplace={},
             )
             self.jsonl_file = self.state_dir / f"run_{self.run_id}.jsonl"
             await self._attempt(asyncio.Semaphore(1))
@@ -469,6 +508,7 @@ class SoakRunner:
                 projected_daily=None,
                 pool_daily_cap=None,
                 last_error=self.last_error,
+                by_marketplace=self.by_marketplace,
                 **stats,
             )
             self._save_state("completed")
@@ -492,14 +532,19 @@ class SoakRunner:
                 requests_per_minute=rpm,
                 in_flight=concurrency,
                 runner="durable",
+                marketplace=self.marketplace,
+                urls=self.urls,
+                by_marketplace={},
             )
             logger.info(
-                "started run %s duration=%.0fh rpm=%s concurrency=%s",
+                "started run %s marketplace=%s duration=%.0fh rpm=%s concurrency=%s",
                 self.run_id,
+                self.marketplace,
                 hours,
                 rpm,
                 concurrency,
             )
+        self.urls = pool_for(self.settings, self.marketplace)
         self.jsonl_file = self.state_dir / f"run_{self.run_id}.jsonl"
         self._save_state("running")
 
@@ -547,6 +592,7 @@ class SoakRunner:
             projected_daily=None,
             pool_daily_cap=None,
             last_error=self.last_error,
+            by_marketplace=self.by_marketplace,
             **stats,
         )
         self._save_state("completed")
@@ -576,6 +622,7 @@ async def print_status(db: Database) -> int:
     finished = as_iso(run.finished_at) or "-"
     print(f"run_id        : {run.id}")
     print(f"status        : {run.status}")
+    print(f"marketplace   : {run.marketplace or '-'}")
     print(f"started_at    : {as_iso(run.started_at)}")
     print(f"finished_at   : {finished}")
     print(f"duration_s    : {run.duration_s}  ({'%.1f' % ((run.duration_s or 0) / 3600)}h)")
@@ -611,6 +658,7 @@ def main() -> int:
     parser.add_argument("--hours", type=float, default=48.0)
     parser.add_argument("--rpm", type=int, default=2)
     parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--marketplace", choices=("ae", "com", "mixed"), default="ae")
     parser.add_argument("--status", action="store_true", help="print the latest soak run and exit")
     parser.add_argument("--once", action="store_true", help="run one attempt then exit")
     parser.add_argument(
@@ -649,6 +697,7 @@ def main() -> int:
                     rpm=args.rpm,
                     concurrency=args.concurrency,
                     once=args.once,
+                    marketplace=args.marketplace,
                 )
             finally:
                 await fetcher.close()

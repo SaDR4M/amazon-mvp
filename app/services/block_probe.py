@@ -82,6 +82,7 @@ class BlockProbeStore:
             "last_error": run.last_error,
             "exit_ip_start": run.exit_ip_start,
             "exit_ip_end": run.exit_ip_end,
+            "marketplace": run.marketplace,
         }
 
     def _attempt_view(self, attempt: BlockProbeAttempt) -> dict[str, Any]:

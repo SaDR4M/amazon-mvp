@@ -324,11 +324,22 @@ consumes daily budgets and may trigger cooldowns:
   the `amazon-ae-soak` service (`scripts/soak.py --control`), survive API
   restarts, and can be stopped from the UI.
 
+The form also selects the **marketplace**: `Amazon.ae`, `Amazon.com`, or
+`Mixed` (alternating AE/COM). The pools come from `BLOCK_PROBE_URLS_AE`
+(falling back to `BLOCK_PROBE_URLS`) and `BLOCK_PROBE_URLS_COM`; the UI shows
+how many products each pool has. The run stores the exact URL snapshot and
+per-marketplace counters, so a retired/resumed run keeps the same products and
+the results show AE vs COM success/block rates separately.
+
 The form previews the projected fetch count against the exit-pool daily cap.
 Only one run can be live at a time (API or durable), and it can be stopped
 from the UI. The list endpoint returns run summaries only; the **Details**
 button loads the latest attempts for one run, so a 24-hour test with thousands
 of attempts does not slow the 3-second poll.
+
+Amazon.com generally has stricter bot mitigation than Amazon.ae, especially
+from non-US exits. The `.com` pool prefers US exits, but the pool has only a
+few of them; expect a different block rate than `.ae`.
 
 The admin **System health** page shows live host CPU/memory and per-service
 CPU/memory for `amazon-ae-api`, `amazon-ae-worker`, `amazon-ae-beat`,
@@ -342,12 +353,16 @@ the block clears:
 ```bash
 .venv/bin/python scripts/block_probe.py \
   --egress proxy \
+  --marketplace ae \
   --interval 60 \
   --max-requests 20 \
   --release \
   --release-interval 120 \
   --yes
 ```
+
+Use `--marketplace com` (or `mixed`) to select the other pool. The script
+writes the marketplace to the run and the Block lab results table shows it.
 
 It writes raw attempts and a summary to PostgreSQL (`block_probe_runs` and
 `block_probe_attempts`) and `data/block_probe/<run-id>.json`, and the results appear in the **Block lab**

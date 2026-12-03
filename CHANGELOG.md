@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-03 (marketplace probes)
+
+### Added
+
+- **Marketplace selector for load tests:** `POST /admin/api/load-probes` accepts
+  `marketplace: "ae" | "com" | "mixed"`. Pools come from
+  `BLOCK_PROBE_URLS_AE` (falling back to `BLOCK_PROBE_URLS`) and
+  `BLOCK_PROBE_URLS_COM`; a default 10-product `.com` pool is included.
+- **Per-marketplace results:** runs store their exact URL snapshot and
+  `by_marketplace` counters; attempts store their marketplace. The Block lab
+  shows AE/COM success and block rates separately and the marketplace selector
+  shows pool counts.
+- **Block probe marketplace:** `scripts/block_probe.py --marketplace
+  ae|com|mixed` selects the pool and records the marketplace.
+
+### Fixed
+
+- `LoadProbeManager` now passes the parsed marketplace to the fetcher, so
+  `.com` requests use the COM exit preference and referer/Accept-Language.
+- The pool daily cap is calculated from exit-state caps (previously it always
+  returned `None` because port snapshots do not carry `daily_cap`).
+
+### Migration
+
+- `c3d4e5f6a7b8` adds `load_probe_runs.marketplace`, `.urls`,
+  `.by_marketplace`, `load_probe_attempts.marketplace`, and
+  `block_probe_runs.marketplace`.
+
 ## 2026-12-03
 
 ### Added

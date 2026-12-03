@@ -15,25 +15,26 @@ FIXTURE = Path(__file__).parent / "fixtures" / "amazon_ae_product.html.gz"
 PRODUCT_URL = "https://www.amazon.ae/dp/B0CNT61VMZ"
 
 
-def _settings(tmp_path: Path) -> Settings:
-    return Settings(
-        _env_file=None,
+def _settings(tmp_path: Path, **overrides) -> Settings:
+    values = {
         **TEST_POSTGRES,
-        db_auto_create=True,
-        jwt_secret="test-jwt-secret",
-        job_backend="inline",
+        "db_auto_create": True,
+        "jwt_secret": "test-jwt-secret",
+        "job_backend": "inline",
         **TEST_REDIS,
-        redis_key_prefix="amz:test",
-        idempotency_ttl_seconds=60,
-        api_require_key=False,
-        egress_config_path=tmp_path / "egresses.yaml",
-        fetch_backend="mock",
-        admin_token="secret",
-        admin_test_url=PRODUCT_URL,
-        block_probe_urls=PRODUCT_URL,
-        load_probe_latency_seconds=1,
-        load_probe_throughput_seconds=60,
-    )
+        "redis_key_prefix": "amz:test",
+        "idempotency_ttl_seconds": 60,
+        "api_require_key": False,
+        "egress_config_path": tmp_path / "egresses.yaml",
+        "fetch_backend": "mock",
+        "admin_token": "secret",
+        "admin_test_url": PRODUCT_URL,
+        "block_probe_urls": PRODUCT_URL,
+        "load_probe_latency_seconds": 1,
+        "load_probe_throughput_seconds": 60,
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
 
 
 def _wait_for_finish(client: TestClient, headers: dict[str, str], run_id: str) -> dict:
@@ -156,6 +157,71 @@ def test_durable_run_is_queued_and_can_be_stopped(tmp_path: Path) -> None:
             item["run"] for item in listing["runs"] if item["run"]["id"] == run["id"]
         )
         assert row["status"] == "stopped"
+
+
+def test_probe_pools_marketplace_selection(tmp_path: Path) -> None:
+    from app.probe_pools import interleave, pool_counts, pool_for
+
+    settings = _settings(
+        tmp_path,
+        amazon_marketplaces="ae,com",
+        block_probe_urls_ae="https://www.amazon.ae/dp/B0CNT61VMZ",
+        block_probe_urls_com=(
+            "https://www.amazon.com/dp/B0FQFB8FMG,"
+            "https://www.amazon.com/dp/B0BZYCJK89"
+        ),
+    )
+    assert pool_counts(settings) == {"ae": 1, "com": 2}
+    assert pool_for(settings, "ae") == ["https://www.amazon.ae/dp/B0CNT61VMZ"]
+    assert pool_for(settings, "com") == [
+        "https://www.amazon.com/dp/B0FQFB8FMG",
+        "https://www.amazon.com/dp/B0BZYCJK89",
+    ]
+    assert pool_for(settings, "mixed") == [
+        "https://www.amazon.ae/dp/B0CNT61VMZ",
+        "https://www.amazon.com/dp/B0FQFB8FMG",
+        "https://www.amazon.com/dp/B0BZYCJK89",
+    ]
+    assert interleave(["a1", "a2"], ["c1", "c2", "c3"]) == [
+        "a1", "c1", "a2", "c2", "c3"
+    ]
+
+
+def test_com_load_probe_records_marketplace(tmp_path: Path) -> None:
+    com_url = "https://www.amazon.com/dp/B0FQFB8FMG"
+    settings = _settings(
+        tmp_path,
+        amazon_marketplaces="ae,com",
+        block_probe_urls_ae=PRODUCT_URL,
+        block_probe_urls_com=com_url,
+    )
+    app = create_app(settings=settings, fetcher=MockFetcher(FIXTURE))
+    headers = {"X-Admin-Token": "secret"}
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/admin/api/load-probes",
+            headers=headers,
+            json={"kind": "latency", "duration_seconds": 1, "marketplace": "com"},
+        )
+        assert response.status_code == 200, response.text
+        run_id = response.json()["run"]["id"]
+
+        item = _wait_for_finish(client, headers, run_id)
+        run = item["run"]
+        assert run["marketplace"] == "com"
+        assert run["product_count"] == 1
+        assert run["by_marketplace"]["com"]["total"] >= 1
+
+        detail = client.get(
+            f"/admin/api/load-probes/{run_id}", headers=headers
+        ).json()
+        assert detail["attempts"]
+        assert detail["attempts"][0]["marketplace"] == "com"
+
+        listing = client.get("/admin/api/load-probes", headers=headers).json()
+        assert listing["product_pools"]["ae"] == 1
+        assert listing["product_pools"]["com"] == 1
 
 
 def test_pool_daily_cap_uses_unique_exit_caps() -> None:

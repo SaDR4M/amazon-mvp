@@ -247,6 +247,7 @@ async def start_load_probe(payload: LoadProbeStart, request: Request):
             duration_seconds=payload.duration_seconds,
             runner=payload.runner,
             requested_by=admin_user.get("id"),
+            marketplace=payload.marketplace,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

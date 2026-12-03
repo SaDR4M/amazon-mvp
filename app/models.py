@@ -11,6 +11,7 @@ class LoadProbeStart(BaseModel):
     in_flight: int = Field(default=8, ge=1)
     duration_seconds: int | None = Field(default=None, ge=1, le=172800)
     runner: Literal["api", "durable"] = "api"
+    marketplace: Literal["ae", "com", "mixed"] = "ae"
 
 
 class Money(BaseModel):

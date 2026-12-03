@@ -143,6 +143,20 @@ class Settings(BaseSettings):
         "https://www.amazon.ae/dp/B0D3F69XSP,"
         "https://www.amazon.ae/dp/B0D3F7CDZX"
     )
+    # Per-marketplace probe pools. AE falls back to BLOCK_PROBE_URLS when empty.
+    block_probe_urls_ae: str = ""
+    block_probe_urls_com: str = (
+        "https://www.amazon.com/dp/B0FQFB8FMG,"
+        "https://www.amazon.com/dp/B0BZYCJK89,"
+        "https://www.amazon.com/dp/B08H75RTZ8,"
+        "https://www.amazon.com/dp/B0CD1JTBSC,"
+        "https://www.amazon.com/dp/B00FLYWNYQ,"
+        "https://www.amazon.com/dp/B0882ZJ48W,"
+        "https://www.amazon.com/dp/B00FZPRUTY,"
+        "https://www.amazon.com/dp/B0F3GWXLTS,"
+        "https://www.amazon.com/dp/B079VP6DH5,"
+        "https://www.amazon.com/dp/B0798DVT68"
+    )
     hourly_sweep_urls: str = (
         "https://www.amazon.ae/dp/B0CNT61VMZ,"
         "https://www.amazon.ae/dp/B0CNT2JSDH,"

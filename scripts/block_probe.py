@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db.base import Base
 from app.db.models import BlockProbeAttempt, BlockProbeRun
+from app.probe_pools import pool_for
 
 BLOCK_MARKERS = (
     "api-services-support",
@@ -108,6 +109,21 @@ def get_exit_ip(proxy: str | None, discovery_url: str, timeout: int = 15) -> str
         path.unlink(missing_ok=True)
 
 
+ACCEPT_LANGUAGE = {
+    "ae": "en-AE,en;q=0.9,ar;q=0.8",
+    "com": "en-US,en;q=0.9",
+}
+REFERER = {
+    "ae": "https://www.amazon.ae/",
+    "com": "https://www.amazon.com/",
+}
+
+
+def marketplace_for_url(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return "com" if host.endswith("amazon.com") else "ae"
+
+
 def fetch_once(
     *,
     proxy: str | None,
@@ -115,6 +131,7 @@ def fetch_once(
     timeout: int,
     cookie_jar: Path | None,
     out_dir: Path,
+    marketplace: str = "ae",
 ) -> dict[str, Any]:
     fd, tmp_name = tempfile.mkstemp(prefix="probe-", suffix=".html", dir=str(out_dir))
     os.close(fd)
@@ -123,8 +140,9 @@ def fetch_once(
         "curl", "-sS", "-L", "--compressed", "--max-redirs", "5",
         "--connect-timeout", "15", "--max-time", str(timeout),
         "-A", UA,
-        "-H", "Accept-Language: en-AE,en;q=0.9,ar;q=0.8",
+        "-H", f"Accept-Language: {ACCEPT_LANGUAGE.get(marketplace, ACCEPT_LANGUAGE['ae'])}",
         "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "-e", REFERER.get(marketplace, REFERER["ae"]),
         "-o", str(tmp_path),
         "-w", "%{http_code} %{time_total} %{size_download}",
     ]
@@ -230,6 +248,7 @@ class ProbeDB:
         interval_s: float,
         max_requests: int,
         urls: list[str],
+        marketplace: str = "ae",
     ) -> None:
         with Session(self.engine) as session:
             session.add(
@@ -243,6 +262,7 @@ class ProbeDB:
                     urls_json=urls,
                     phase="threshold",
                     status="running",
+                    marketplace=marketplace,
                 )
             )
             session.commit()
@@ -313,6 +333,7 @@ class ProbeDB:
                 "last_error": run.last_error,
                 "exit_ip_start": run.exit_ip_start,
                 "exit_ip_end": run.exit_ip_end,
+                "marketplace": run.marketplace,
             }
 
     def close(self) -> None:
@@ -353,6 +374,7 @@ def main() -> int:
     parser.add_argument("--egress", default="", help="Egress name from the config")
     parser.add_argument("--proxy", default="", help="Proxy URL (overrides --egress)")
     parser.add_argument("--direct", action="store_true", help="Use a direct connection (no proxy)")
+    parser.add_argument("--marketplace", choices=("ae", "com", "mixed"), default="ae")
     parser.add_argument("--urls", default="", help="Comma-separated product URLs")
     parser.add_argument("--url-file", default="", help="File with one product URL per line")
     parser.add_argument("--interval", type=float, default=10.0, help="Seconds between threshold requests")
@@ -387,10 +409,11 @@ def main() -> int:
     if args.urls:
         urls.extend(part.strip() for part in args.urls.split(",") if part.strip())
     if not urls:
-        urls = [item.strip() for item in settings.block_probe_urls.split(",") if item.strip()]
-    if not urls:
-        print("Set BLOCK_PROBE_URLS in .env or pass --urls", file=sys.stderr)
-        return 2
+        try:
+            urls = pool_for(settings, args.marketplace)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     proxy = args.proxy or None
     egress_name = args.egress or "direct"
@@ -424,12 +447,16 @@ def main() -> int:
         interval_s=args.interval,
         max_requests=args.max_requests,
         urls=urls,
+        marketplace=args.marketplace,
     )
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    print(f"run={run_id} egress={egress_name} proxy={proxy_display or 'direct'}")
+    print(
+        f"run={run_id} egress={egress_name} marketplace={args.marketplace} "
+        f"proxy={proxy_display or 'direct'}"
+    )
     print(f"threshold: interval={args.interval}s max_requests={args.max_requests} urls={len(urls)}")
     if args.start_delay > 0:
         print(f"waiting {args.start_delay:.0f}s before the first request", flush=True)
@@ -465,6 +492,7 @@ def main() -> int:
                 timeout=args.timeout,
                 cookie_jar=cookie_jar,
                 out_dir=out_dir,
+                marketplace=marketplace_for_url(url),
             )
             seq += 1
             attempts_before_block = seq
@@ -528,6 +556,7 @@ def main() -> int:
                     timeout=args.timeout,
                     cookie_jar=None,
                     out_dir=out_dir,
+                    marketplace=marketplace_for_url(url),
                 )
                 seq += 1
                 database.insert_attempt(run_id=run_id, seq=seq, phase="release", url=url, attempt=attempt)

@@ -360,6 +360,7 @@ class BlockProbeRun(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     exit_ip_start: Mapped[str | None] = mapped_column(String(64))
     exit_ip_end: Mapped[str | None] = mapped_column(String(64))
+    marketplace: Mapped[str | None] = mapped_column(String(16))
 
     attempts: Mapped[list[BlockProbeAttempt]] = relationship(
         back_populates="run", cascade="all, delete-orphan", lazy="selectin"
@@ -428,6 +429,9 @@ class LoadProbeRun(Base):
         Boolean, nullable=False, default=False, server_default="false"
     )
     requested_by: Mapped[str | None] = mapped_column(String(64))
+    marketplace: Mapped[str | None] = mapped_column(String(16))
+    urls: Mapped[list[str] | None] = mapped_column(JSONB)
+    by_marketplace: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
     # Attempts are fetched explicitly with a LIMIT; never eager-load the whole run.
     attempts: Mapped[list[LoadProbeAttempt]] = relationship(
@@ -453,5 +457,6 @@ class LoadProbeAttempt(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer)
     classification: Mapped[str | None] = mapped_column(String(32))
     reason: Mapped[str | None] = mapped_column(Text)
+    marketplace: Mapped[str | None] = mapped_column(String(16))
 
     run: Mapped[LoadProbeRun] = relationship(back_populates="attempts")

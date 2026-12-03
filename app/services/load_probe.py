@@ -25,6 +25,7 @@ from app.errors import (
 from app.fetchers.base import Fetcher
 from app.parser.amazon import parse_product
 from app.parser.url import parse_amazon_url
+from app.probe_pools import pool_counts, pool_for
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,10 @@ class ProbeOutcome:
     retry_after: int | None = None
 
 
+def empty_marketplace_stats() -> dict[str, int]:
+    return {"total": 0, "successes": 0, "blocks": 0, "errors": 0, "not_found": 0}
+
+
 @dataclass
 class RunState:
     run_id: str
@@ -53,6 +58,8 @@ class RunState:
     started_monotonic: float
     requests_per_minute: int | None
     in_flight: int
+    marketplace: str
+    urls: list[str]
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     seq: int = 0
     total: int = 0
@@ -62,6 +69,7 @@ class RunState:
     not_found: int = 0
     latencies: list[int] = field(default_factory=list)
     last_error: str | None = None
+    by_marketplace: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @property
     def deadline(self) -> float:
@@ -85,6 +93,9 @@ class LoadProbeStore:
         runner: str = API_RUNNER,
         status: str = RUNNING_STATUS,
         requested_by: str | None = None,
+        marketplace: str | None = None,
+        urls: list[str] | None = None,
+        by_marketplace: dict[str, dict[str, int]] | None = None,
     ) -> None:
         async with self.db.session() as session:
             session.add(
@@ -98,6 +109,9 @@ class LoadProbeStore:
                     in_flight=in_flight,
                     runner=runner,
                     requested_by=requested_by,
+                    marketplace=marketplace,
+                    urls=urls,
+                    by_marketplace=by_marketplace,
                 )
             )
             await session.commit()
@@ -113,6 +127,7 @@ class LoadProbeStore:
         latency_ms: int,
         classification: str,
         reason: str | None,
+        marketplace: str | None = None,
     ) -> None:
         async with self.db.session() as session:
             session.add(
@@ -125,6 +140,7 @@ class LoadProbeStore:
                     latency_ms=latency_ms,
                     classification=classification,
                     reason=reason,
+                    marketplace=marketplace,
                 )
             )
             await session.commit()
@@ -144,6 +160,7 @@ class LoadProbeStore:
         min_latency_ms: int | None,
         max_latency_ms: int | None,
         last_error: str | None,
+        by_marketplace: dict[str, dict[str, int]] | None = None,
     ) -> None:
         async with self.db.session() as session:
             await session.execute(
@@ -161,6 +178,7 @@ class LoadProbeStore:
                     min_latency_ms=min_latency_ms,
                     max_latency_ms=max_latency_ms,
                     last_error=last_error,
+                    by_marketplace=by_marketplace,
                 )
             )
             await session.commit()
@@ -183,6 +201,7 @@ class LoadProbeStore:
         projected_daily: int | None,
         pool_daily_cap: int | None,
         last_error: str | None,
+        by_marketplace: dict[str, dict[str, int]] | None = None,
     ) -> None:
         async with self.db.session() as session:
             await session.execute(
@@ -204,6 +223,7 @@ class LoadProbeStore:
                     projected_daily=projected_daily,
                     pool_daily_cap=pool_daily_cap,
                     last_error=last_error,
+                    by_marketplace=by_marketplace,
                 )
             )
             await session.commit()
@@ -307,6 +327,19 @@ class LoadProbeStore:
         if run_id is None:
             return None
         return await self.get_run(run_id, attempts_limit=0)
+
+    async def get_run_pool(self, run_id: str) -> tuple[str | None, list[str] | None]:
+        async with self.db.session() as session:
+            row = (
+                await session.execute(
+                    select(LoadProbeRun.marketplace, LoadProbeRun.urls).where(
+                        LoadProbeRun.id == run_id
+                    )
+                )
+            ).first()
+        if row is None:
+            return None, None
+        return row[0], list(row[1] or []) if row[1] is not None else None
 
     async def get_pending_durable(self) -> dict[str, Any] | None:
         async with self.db.session() as session:
@@ -415,6 +448,9 @@ class LoadProbeStore:
             "runner": run.runner,
             "stop_requested": bool(run.stop_requested),
             "requested_by": run.requested_by,
+            "marketplace": run.marketplace,
+            "product_count": len(run.urls or []),
+            "by_marketplace": run.by_marketplace or {},
         }
 
     def _attempt_view(self, attempt: LoadProbeAttempt) -> dict[str, Any]:
@@ -426,6 +462,7 @@ class LoadProbeStore:
             "latency_ms": attempt.latency_ms,
             "classification": attempt.classification,
             "reason": attempt.reason,
+            "marketplace": attempt.marketplace,
         }
 
 
@@ -436,11 +473,6 @@ class LoadProbeManager:
         self.store = LoadProbeStore(db)
         self.fetcher = fetcher
         self.settings = settings
-        self.urls = [
-            item.strip()
-            for item in settings.block_probe_urls.split(",")
-            if item.strip()
-        ] or [settings.admin_test_url]
         self._task: asyncio.Task[None] | None = None
         self._state: RunState | None = None
         self._lock = asyncio.Lock()
@@ -460,11 +492,14 @@ class LoadProbeManager:
         duration_seconds: int | None = None,
         runner: str = API_RUNNER,
         requested_by: str | None = None,
+        marketplace: str = "ae",
     ) -> dict[str, Any]:
         if kind not in LOAD_PROBE_KINDS:
             raise ValueError(f"unsupported probe kind: {kind}")
         if runner not in (API_RUNNER, DURABLE_RUNNER):
             raise ValueError(f"unsupported probe runner: {runner}")
+        marketplace = marketplace.lower()
+        urls = pool_for(self.settings, marketplace)
         async with self._lock:
             duration = duration_seconds or (
                 self.settings.load_probe_latency_seconds
@@ -490,13 +525,18 @@ class LoadProbeManager:
                     runner=DURABLE_RUNNER,
                     status=QUEUED_STATUS,
                     requested_by=requested_by,
+                    marketplace=marketplace,
+                    urls=urls,
+                    by_marketplace={},
                 )
                 logger.info(
-                    "durable load probe queued id=%s kind=%s duration=%ss rpm=%s",
+                    "durable load probe queued id=%s kind=%s marketplace=%s duration=%ss rpm=%s products=%s",
                     run_id,
                     kind,
+                    marketplace,
                     duration,
                     rpm,
+                    len(urls),
                 )
                 return await self._run_view(run_id)
 
@@ -511,6 +551,9 @@ class LoadProbeManager:
                 in_flight=in_flight,
                 runner=API_RUNNER,
                 requested_by=requested_by,
+                marketplace=marketplace,
+                urls=urls,
+                by_marketplace={},
             )
             state = RunState(
                 run_id=run_id,
@@ -520,16 +563,21 @@ class LoadProbeManager:
                 started_monotonic=time.monotonic(),
                 requests_per_minute=rpm,
                 in_flight=in_flight,
+                marketplace=marketplace,
+                urls=urls,
+                by_marketplace={},
             )
             self._state = state
             self._task = asyncio.create_task(self._run(state), name=f"load-probe:{run_id}")
             logger.info(
-                "load probe started id=%s kind=%s duration=%ss rpm=%s in_flight=%s",
+                "load probe started id=%s kind=%s marketplace=%s duration=%ss rpm=%s in_flight=%s products=%s",
                 run_id,
                 kind,
+                marketplace,
                 duration,
                 rpm,
                 in_flight,
+                len(urls),
             )
             return await self._run_view(run_id)
 
@@ -583,6 +631,7 @@ class LoadProbeManager:
             "runs": runs,
             "active": active,
             "pool_daily_cap": self._pool_daily_cap(),
+            "product_pools": pool_counts(self.settings),
         }
 
     async def close(self) -> None:
@@ -666,14 +715,16 @@ class LoadProbeManager:
     async def _attempt(self, state: RunState) -> ProbeOutcome:
         state.seq += 1
         seq = state.seq
-        url = self.urls[(seq - 1) % len(self.urls)]
+        url = state.urls[(seq - 1) % len(state.urls)]
         started_at = utcnow()
         started = time.perf_counter()
         outcome = ProbeOutcome(classification="error")
         parsed = None
         try:
             parsed = parse_amazon_url(url)
-            fetch_result = await self.fetcher.fetch(parsed.fetch_url)
+            fetch_result = await self.fetcher.fetch(
+                parsed.fetch_url, marketplace=parsed.marketplace
+            )
             await asyncio.to_thread(parse_product, fetch_result.html, parsed)
             outcome = ProbeOutcome(classification="success")
         except ProductNotFoundError:
@@ -714,25 +765,46 @@ class LoadProbeManager:
             latency_ms=latency_ms,
             classification=outcome.classification,
             reason=outcome.reason,
+            marketplace=parsed.marketplace if parsed is not None else None,
         )
-        self._apply_outcome(state, outcome, latency_ms)
+        self._apply_outcome(
+            state,
+            outcome,
+            latency_ms,
+            marketplace=parsed.marketplace if parsed is not None else "unknown",
+        )
         async with self._persist_lock:
             await self._persist_progress(state)
         return outcome
 
-    def _apply_outcome(self, state: RunState, outcome: ProbeOutcome, latency_ms: int) -> None:
+    def _apply_outcome(
+        self,
+        state: RunState,
+        outcome: ProbeOutcome,
+        latency_ms: int,
+        *,
+        marketplace: str,
+    ) -> None:
         state.total += 1
+        bucket = state.by_marketplace.setdefault(
+            marketplace, empty_marketplace_stats()
+        )
+        bucket["total"] += 1
         if outcome.classification == "success":
             state.successes += 1
+            bucket["successes"] += 1
             state.latencies.append(latency_ms)
         elif outcome.classification == "blocked":
             state.blocks += 1
+            bucket["blocks"] += 1
             state.last_error = outcome.reason
         elif outcome.classification == "not_found":
             state.not_found += 1
+            bucket["not_found"] += 1
             state.last_error = outcome.reason
         else:
             state.errors += 1
+            bucket["errors"] += 1
             state.last_error = outcome.reason
 
     def _latency_stats(self, state: RunState) -> dict[str, int | None]:
@@ -765,6 +837,7 @@ class LoadProbeManager:
             errors=state.errors,
             not_found=state.not_found,
             last_error=state.last_error,
+            by_marketplace=state.by_marketplace,
             **stats,
         )
 
@@ -788,6 +861,7 @@ class LoadProbeManager:
                 projected_daily=projected_daily,
                 pool_daily_cap=pool_cap,
                 last_error=state.last_error,
+                by_marketplace=state.by_marketplace,
                 **stats,
             )
         logger.info(
